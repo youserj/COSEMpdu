@@ -2,14 +2,67 @@
 //!
 //! Mirrors `src/COSEMpdu/data.py`: a single [`Data`] choice type carrying every
 //! COSEM base data type. Each variant maps to the implicit tag number used by
-//! A-XDR (IEC 61334-6 §6.6).
+//! A-XDR (IEC 61334-6:2000 §6.6 "CHOICE" — doc/IEC61334-6-2000/03-06-choice.md).
 
 use crate::axdr::{
-    get_bit_string, get_length, get_octet_string, get_string, put_bit_string,
-    put_length, put_octet_string, put_string,
+    get_bit_string, get_length, get_octet_string, get_string, put_bit_string, put_length,
+    put_octet_string, put_string,
 };
-use bytebuffer::{ByteBuffer, Reader};
 use crate::error::{Error, Result};
+use crate::stream::StreamSink;
+use bytebuffer::{ByteBuffer, Reader};
+
+/// Advance `buf` past one A-XDR value (tag + content) without materializing it.
+pub fn skip_value(buf: &mut Reader<'_>) -> Result<()> {
+    let tag = buf.get_u8()?;
+    skip_value_content(buf, tag)
+}
+
+fn skip_value_content(buf: &mut Reader<'_>, tag: u8) -> Result<()> {
+    if let Some(size) = crate::stream::scalar_size(tag) {
+        buf.read(size)?;
+        return Ok(());
+    }
+    match tag {
+        // array / structure: length = element count
+        1 | 2 => {
+            let count = get_length(buf)?;
+            for _ in 0..count {
+                skip_value(buf)?;
+            }
+            Ok(())
+        }
+        // bit-string: length = significant bit count
+        4 => {
+            let bit_len = get_length(buf)?;
+            buf.read(bit_len.div_ceil(8))?;
+            Ok(())
+        }
+        // octet / visible / utf8 string: length = byte count
+        9 | 10 | 12 => {
+            let len = get_length(buf)?;
+            buf.read(len)?;
+            Ok(())
+        }
+        // compact-array: contents-description + octet-string
+        19 => {
+            buf.get_u8()?;
+            let len = get_length(buf)?;
+            buf.read(len)?;
+            Ok(())
+        }
+        _ => Err(Error::UnknownTag { tag }),
+    }
+}
+
+/// Read one A-XDR value (advancing `buf`), returning a zero-copy read-only
+/// cursor over its bytes (tag + content).
+pub fn data_value<'a>(buf: &mut Reader<'a>) -> Result<Reader<'a>> {
+    let start = buf.pos();
+    skip_value(buf)?;
+    let end = buf.pos();
+    Ok(Reader::new(buf.read_at(start, end - start)?))
+}
 
 /// COSEM DLMS data value (`Data ::= CHOICE`).
 ///
@@ -56,7 +109,6 @@ impl<'a, T> Arena<'a, T> {
         // handed out slice because `len` only ever advances.
         Ok(unsafe { core::slice::from_raw_parts_mut(ptr.add(start), n) })
     }
-
 }
 
 /// Decode `n` `Data` values from `buf` into `arena`, returning them as a
@@ -159,25 +211,108 @@ pub trait FromStructure<'a>: Sized {
 
 /// Common A-XDR codec: encode to / decode from a buffer.
 ///
-/// `get` borrows the decoded bytes for `'a`. An owned type (e.g. a concrete
-/// structure) can implement `Codec<'a>` for any `'a`, while [`Data`], which
-/// borrows, implements `Codec<'a>` for `Data<'a>`.
-pub trait Codec<'a>: Sized {
+/// Object-safe: a concrete typed value (Register value, `scal-unit-type`, …)
+/// implements this trait and can be used as `dyn Codec`. `get` is `Sized`-only
+/// (it returns an owned `Self`), so it is not callable on `dyn Codec`.
+pub trait Codec: Send + Sync {
     /// Encode into `buf`, returning the number of bytes written.
     fn put(&self, buf: &mut ByteBuffer<'_>) -> Result<usize>;
 
-    /// Decode from `buf`.
-    fn get(buf: &mut Reader<'a>, arena: &mut Arena<'a, Data<'a>>) -> Result<Self>;
+    /// Decode and validate `data`, writing the value into `self` (SET / NVM load).
+    fn assign(&mut self, data: &Data<'_>) -> Result<()>;
+
+    /// Begin streaming a new value directly into `self`, if this type supports
+    /// streaming decode. Returns `None` otherwise.
+    fn stream_sink(&mut self) -> Option<&mut (dyn StreamSink + '_)> {
+        None
+    }
+
+    /// If the value is an octet-string, return its raw bytes (for comparison,
+    /// e.g. against `called-AP-title`); `None` otherwise.
+    fn octet_string(&self) -> Option<&[u8]> {
+        None
+    }
+
+    /// If the value is an `associated_partners_type` structure, return its
+    /// `(client_SAP, server_SAP)`; `None` otherwise.
+    fn associated_partners(&self) -> Option<(u8, u16)> {
+        None
+    }
+
+    /// If the value is a `mechanism_name_type` structure, return its mechanism
+    /// id (the last OID arc, `0`…`7`); `None` otherwise.
+    fn authentication_mechanism(&self) -> Option<u8> {
+        None
+    }
+
+    /// If the value is an enum, return its numeric value (e.g. `security_suite`);
+    /// `None` otherwise.
+    fn enum_value(&self) -> Option<u8> {
+        None
+    }
+
+    /// Decode a whole value from bytes into an owned `Self` (`Sized` types only).
+    fn get<'a>(buf: &mut Reader<'a>, arena: &mut Arena<'a, Data<'a>>) -> Result<Self>
+    where
+        Self: Sized + Default,
+    {
+        let data = Data::get(buf, arena)?;
+        let mut value = Self::default();
+        value.assign(&data)?;
+        Ok(value)
+    }
+
+    /// Encode the window `[offset, offset + max)` of the A-XDR encoding into
+    /// `buf`, returning `(bytes_written, last_block)`; `None` if windowed
+    /// encoding is not supported for this value.
+    ///
+    /// This is the encoder behind `get-response-with-datablock` for plain values.
+    /// The default is `None`: small values (scalars, small composites) always fit a
+    /// normal response and never need block transfer, so keeping the default tiny
+    /// avoids a per-type monomorphised encoder (ROM). Large types (`OctetString`,
+    /// `ArrayOwned`, …) override it with a real windowed encoder.
+    fn put_block(
+        &self,
+        _offset: usize,
+        _max: usize,
+        _buf: &mut ByteBuffer<'_>,
+    ) -> Option<Result<(usize, bool)>> {
+        None
+    }
 }
 
-impl<'a> Codec<'a> for Data<'a> {
-    fn put(&self, buf: &mut ByteBuffer<'_>) -> Result<usize> {
-        Data::put(self, buf)
+/// Copy `chunk` — whose first byte sits at logical position `chunk_pos` — into
+/// `buf`, clipped to the logical window `[offset, offset + max)`.
+///
+/// Shared by the windowed encoders ([`Codec::put_block`] implementations):
+/// returns the number of bytes written (0 if the chunk does not intersect the
+/// window).
+pub fn put_window(
+    chunk: &[u8],
+    chunk_pos: usize,
+    offset: usize,
+    max: usize,
+    buf: &mut ByteBuffer<'_>,
+) -> Result<usize> {
+    let win_end = offset.saturating_add(max);
+    let chunk_end = chunk_pos.saturating_add(chunk.len());
+    let lo = chunk_pos.max(offset);
+    let hi = chunk_end.min(win_end);
+    if lo < hi {
+        buf.write(&chunk[lo - chunk_pos..hi - chunk_pos])
+            .map_err(Error::ByteBufferError)
+    } else {
+        Ok(0)
     }
+}
 
-    fn get(buf: &mut Reader<'a>, arena: &mut Arena<'a, Data<'a>>) -> Result<Self> {
-        Data::get(buf, arena)
-    }
+/// Minimal encode-only trait: a value that can encode itself to A-XDR.
+///
+/// Unlike [`Codec`], it does not require decode (`assign`/`stream_sink`); useful
+/// for read-only borrowed views (e.g. the Association LN `object_list`).
+pub trait Encodable {
+    /// Encode into `buf`, returning the number of bytes written.
+    fn put(&self, buf: &mut ByteBuffer<'_>) -> Result<usize>;
 }
 
 /// Generate an `as_*` accessor that extracts a `Copy`-carrying variant.
@@ -374,9 +509,7 @@ impl<'a> Data<'a> {
             Data::Unsigned(v) | Data::Enum(v) | Data::DeltaUnsigned(v) => {
                 Ok(buf.write(&v.to_be_bytes())?)
             }
-            Data::LongUnsigned(v) | Data::DeltaLongUnsigned(v) => {
-                Ok(buf.write(&v.to_be_bytes())?)
-            }
+            Data::LongUnsigned(v) | Data::DeltaLongUnsigned(v) => Ok(buf.write(&v.to_be_bytes())?),
             Data::CompactArray {
                 contents_description,
                 array_contents,
@@ -402,7 +535,11 @@ impl<'a> Data<'a> {
     }
 
     /// Decode content for a known tag.
-    pub fn get_lc(buf: &mut Reader<'a>, arena: &mut Arena<'a, Data<'a>>, tag: u8) -> Result<Data<'a>> {
+    pub fn get_lc(
+        buf: &mut Reader<'a>,
+        arena: &mut Arena<'a, Data<'a>>,
+        tag: u8,
+    ) -> Result<Data<'a>> {
         Ok(match tag {
             0 => Data::NullData,
             1 => Data::Array(read_items(buf, arena)?),
@@ -441,7 +578,7 @@ impl<'a> Data<'a> {
             32 => Data::DeltaLongUnsigned(u16::from_be_bytes(read_n::<2>(buf)?)),
             33 => Data::DeltaDoubleLongUnsigned(u32::from_be_bytes(read_n::<4>(buf)?)),
             255 => Data::DontCare,
-            _ => return Err(Error::UnknownTag { name: "Data", tag }),
+            _ => return Err(Error::UnknownTag { tag }),
         })
     }
 }
@@ -503,7 +640,10 @@ mod tests {
             Data::OctetString(b"\x01\x02\x03\x04\x05"),
             Data::VisibleString("hello"),
             Data::Utf8String("héllo"),
-            Data::BitString { bytes: b"\xAA\x40", bit_len: 10 },
+            Data::BitString {
+                bytes: b"\xAA\x40",
+                bit_len: 10,
+            },
             Data::Boolean(true),
             Data::NullData,
             Data::DontCare,
@@ -545,7 +685,10 @@ mod tests {
 
     #[test]
     fn bit_string_bit_accessor() {
-        let d = Data::BitString { bytes: b"\xAA\x40", bit_len: 10 };
+        let d = Data::BitString {
+            bytes: b"\xAA\x40",
+            bit_len: 10,
+        };
         assert_eq!(d.bit(0), Some(1));
         assert_eq!(d.bit(1), Some(0));
         assert_eq!(d.bit(8), Some(0));
@@ -561,7 +704,7 @@ mod tests {
     /// implements [`Codec`] to bridge to/from the generic [`Data::Structure`];
     /// it also implements [`FromStructure`] so it can be obtained via
     /// [`Data::recast`].
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     struct ScalUnitType {
         scaler: i8,
         unit: u8,
@@ -596,17 +739,14 @@ mod tests {
         }
     }
 
-    impl<'a> Codec<'a> for ScalUnitType {
+    impl Codec for ScalUnitType {
         fn put(&self, buf: &mut ByteBuffer<'_>) -> Result<usize> {
             Data::Structure(&[Data::Integer(self.scaler), Data::Enum(self.unit)]).put(buf)
         }
 
-        fn get(buf: &mut Reader<'a>, arena: &mut Arena<'a, Data<'a>>) -> Result<Self> {
-            let d = Data::get(buf, arena)?;
-            let fields = d
-                .as_structure()
-                .ok_or_else(|| Error::message("expected a structure"))?;
-            ScalUnitType::from_structure(fields)
+        fn assign(&mut self, data: &Data<'_>) -> Result<()> {
+            *self = data.recast::<ScalUnitType>()?;
+            Ok(())
         }
     }
 

@@ -8,6 +8,7 @@
 //! touches the heap and error reporting is infallible — suitable for `no_std`
 //! embedded targets where no global allocator is available on the error path.
 
+use crate::acse::AssociateSourceDiagnostic;
 use crate::x680::Class;
 
 /// Top-level error type.
@@ -16,50 +17,47 @@ pub enum Error {
     // ---------------------------------------------------------------------
     // Buffer / input size
     // ---------------------------------------------------------------------
-    /// Cursor moved past the end of the buffer.
-    PositionOutOfRange { index: usize },
-
-    /// Cursor shift moved outside the buffer bounds.
-    ShiftOutOfRange { shift: isize },
-
-    /// Not enough bytes remaining to satisfy a read or write.
-    NotEnoughSpace { needed: usize },
-
-    /// Input larger than the fixed-size decode buffer.
-    InputTooLarge { len: usize, max: usize },
-
+    ByteBufferError(bytebuffer::Error),
     // ---------------------------------------------------------------------
     // Tag / class mismatches
     // ---------------------------------------------------------------------
     /// Decoded tag number does not match the expected one.
-    TagNumber { expected: u64, actual: u64 },
+    TagNumber {
+        expected: u8,
+        actual: u8,
+    },
 
     /// Decoded tag class does not match the expected one.
-    TagClass { expected: Class, actual: Class },
+    TagClass {
+        expected: Class,
+        actual: Class,
+    },
 
     /// Expected a named APDU tag byte, got a different one.
-    UnexpectedTag { name: &'static str, actual: u8 },
-
-    /// Unrecognized discriminator within a CHOICE.
-    UnknownChoice { name: &'static str, choice: u8 },
+    UnexpectedTag {
+        name: &'static str,
+        actual: u8,
+    },
 
     /// Unrecognized top-level tag byte.
-    UnknownTag { name: &'static str, tag: u8 },
-
-    /// A universal tag number that this decoder does not implement.
-    UnsupportedUniversalTag { number: u64 },
-
-    /// Expected a universal-class tag, got another class.
-    ExpectedUniversalClass { actual: Class },
+    UnknownTag {
+        tag: u8,
+    },
 
     // ---------------------------------------------------------------------
     // Value / constraint validation
     // ---------------------------------------------------------------------
     /// A length value failed its constraint (X.690 §8.1.3).
-    InvalidLength { value: i64 },
+    InvalidLength {
+        value: i64,
+    },
 
     /// An integer value fell outside its permitted range.
-    ValueOutOfRange { value: i64, lower: i64, upper: i64 },
+    ValueOutOfRange {
+        value: i64,
+        lower: i64,
+        upper: i64,
+    },
 
     /// An ACSE OBJECT IDENTIFIER did not conform to the DLMS/COSEM structure
     /// `{ 2 16 756 5 8 X Y }`.
@@ -72,19 +70,62 @@ pub enum Error {
     IntegerEmpty,
 
     /// INTEGER content is too wide to fit in an `i64`.
-    IntegerTooWide { len: usize },
+    IntegerTooWide {
+        len: usize,
+    },
 
     /// BIT STRING carried an invalid unused-bits count.
-    InvalidUnusedBits { unused: u8 },
+    InvalidUnusedBits {
+        unused: u8,
+    },
 
     // ---------------------------------------------------------------------
     // Unsupported operations / invalid data
     // ---------------------------------------------------------------------
     /// A type or operation that is not implemented.
-    Unsupported { what: &'static str },
+    Unsupported {
+        what: &'static str,
+    },
 
     /// Input bytes were not valid UTF-8.
-    InvalidUtf8 { valid_up_to: usize },
+    InvalidUtf8 {
+        valid_up_to: usize,
+    },
+
+    // ---------------------------------------------------------------------
+    // Stream decoding (cosempdu::stream)
+    // ---------------------------------------------------------------------
+    /// The sink did not expect a scalar value.
+    UnexpectedScalar,
+
+    /// The sink did not expect a length-prefixed blob.
+    UnexpectedBlob,
+
+    /// The sink did not expect a composite (array/structure).
+    UnexpectedComposite,
+
+    /// Input bytes remained after the value was already complete.
+    TrailingData,
+
+    /// The stream ended before the value was complete.
+    IncompleteValue,
+
+    /// A variable-length integer had an invalid encoding.
+    InvalidLengthEncoding,
+
+    /// The decoder reached an internal state that should be unreachable.
+    InternalState,
+
+    /// Composite nesting exceeded the maximum supported depth.
+    NestingTooDeep,
+
+    WrongAssociationResult {
+        actual: u8,
+    },
+
+    /// An ACSE associate failure carrying the `Associate-source-diagnostic`
+    /// to report in the AARE.
+    AssociateSourceDiagnostic(AssociateSourceDiagnostic),
 
     /// A message without any dynamic data.
     Message(&'static str),
@@ -103,43 +144,30 @@ impl Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Error::PositionOutOfRange { index } => {
-                write!(f, "buffer position {index} out of range")
-            }
-            Error::ShiftOutOfRange { shift } => {
-                write!(f, "buffer shift {shift} out of range")
-            }
-            Error::NotEnoughSpace { needed } => {
-                write!(f, "not enough space: {needed} bytes needed")
-            }
-            Error::InputTooLarge { len, max } => {
-                write!(f, "input too large: {len} bytes (maximum {max})")
-            }
+            Error::ByteBufferError(e) => write!(f, "{}", e),
             Error::TagNumber { expected, actual } => {
                 write!(f, "tag mismatch: expected number {expected}, got {actual}")
             }
             Error::TagClass { expected, actual } => {
-                write!(f, "tag mismatch: expected class {expected:?}, got {actual:?}")
+                write!(
+                    f,
+                    "tag mismatch: expected class {expected:?}, got {actual:?}"
+                )
             }
             Error::UnexpectedTag { name, actual } => {
                 write!(f, "expected {name}, got {actual}")
             }
-            Error::UnknownChoice { name, choice } => {
-                write!(f, "unknown {name} choice {choice}")
-            }
-            Error::UnknownTag { name, tag } => {
-                write!(f, "unknown {name} tag {tag}")
-            }
-            Error::UnsupportedUniversalTag { number } => {
-                write!(f, "unsupported universal tag {number}")
-            }
-            Error::ExpectedUniversalClass { actual } => {
-                write!(f, "expected universal class, got {actual:?}")
+            Error::UnknownTag { tag } => {
+                write!(f, "unknown tag {tag}")
             }
             Error::InvalidLength { value } => {
                 write!(f, "invalid length value {value}")
             }
-            Error::ValueOutOfRange { value, lower, upper } => {
+            Error::ValueOutOfRange {
+                value,
+                lower,
+                upper,
+            } => {
                 write!(f, "value {value} outside range ({lower}..{upper})")
             }
             Error::InvalidAcseOid => {
@@ -158,6 +186,20 @@ impl core::fmt::Display for Error {
             Error::InvalidUtf8 { valid_up_to } => {
                 write!(f, "invalid UTF-8: {valid_up_to} bytes parsed")
             }
+            Error::UnexpectedScalar => write!(f, "scalar not expected"),
+            Error::UnexpectedBlob => write!(f, "blob not expected"),
+            Error::UnexpectedComposite => write!(f, "composite not expected"),
+            Error::TrailingData => write!(f, "trailing data after complete value"),
+            Error::IncompleteValue => write!(f, "incomplete value"),
+            Error::InvalidLengthEncoding => write!(f, "invalid variable-length integer encoding"),
+            Error::InternalState => write!(f, "decoder internal state error"),
+            Error::NestingTooDeep => write!(f, "composite nesting too deep"),
+            Error::WrongAssociationResult { actual } => {
+                write!(f, "invalid Association-result: {actual}")
+            }
+            Error::AssociateSourceDiagnostic(d) => {
+                write!(f, "associate-source-diagnostic: {d:?}")
+            }
             Error::Message(msg) => write!(f, "{msg}"),
         }
     }
@@ -168,19 +210,6 @@ impl std::error::Error for Error {}
 
 impl From<bytebuffer::Error> for Error {
     fn from(err: bytebuffer::Error) -> Self {
-        match err {
-            bytebuffer::Error::PositionOutOfRange { index } => {
-                Error::PositionOutOfRange { index }
-            }
-            bytebuffer::Error::ShiftOutOfRange { shift } => {
-                Error::ShiftOutOfRange { shift }
-            }
-            bytebuffer::Error::NotEnoughSpace { needed } => {
-                Error::NotEnoughSpace { needed }
-            }
-            bytebuffer::Error::InputTooLarge { len, max } => {
-                Error::InputTooLarge { len, max }
-            }
-        }
+        Error::ByteBufferError(err)
     }
 }

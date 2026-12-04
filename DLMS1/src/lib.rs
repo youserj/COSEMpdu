@@ -11,16 +11,27 @@
 //!   the [`InterfaceClass`] trait and concrete class implementations.
 //!
 //! The crate is `no_std`-compatible (uses only `core`), mirroring `cosempdu`.
+//!
+//! The A-XDR encoding rules used by the underlying codec are transcribed in
+//! `doc/IEC61334-6-2000/` (index: `doc/REFERENCES.md`).
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
+pub mod common_data_types;
 pub mod error;
 pub mod ic;
 pub mod obis;
 
+pub use common_data_types::{
+    Array, ArrayOwned, Bcd, BitString, Boolean, CompactArray, Date, DateTime, DeltaDoubleLong,
+    DeltaDoubleLongUnsigned, DeltaInteger, DeltaLong, DeltaLongUnsigned, DeltaUnsigned, DoubleLong,
+    DoubleLongUnsigned, Enum, Float32, Float64, Integer, Long, Long64, Long64Unsigned,
+    LongUnsigned, NullData, OctetString, OctetStringSized, Time, Unsigned, Utf8String,
+    VisibleString,
+};
 pub use error::{Error, Result};
 pub use ic::{
-    Attribute, AttributeInfo, AttributeKey, AttributeType, ClassId, Classifier,
-    CommonDataType, InterfaceClass, Validator,
+    AttributeInfo, AttributeKey, AttributeType, ClassId, Classifier, CommonDataType,
+    InterfaceClass, Validator,
 };
 pub use obis::ObisCode;

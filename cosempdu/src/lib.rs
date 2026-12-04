@@ -11,6 +11,7 @@ pub mod axdr;
 pub mod ber;
 pub mod data;
 pub mod error;
+pub mod stream;
 pub mod x680;
 pub mod x690;
 
