@@ -4,6 +4,12 @@
 //! services from `src/COSEMpdu/apdu.py` (Green Book 8.3). The complete xDLMS
 //! APDU is a large CHOICE; this module implements the most commonly used
 //! services plus the [`XDLMSApdu`] dispatch type.
+//!
+//! A-XDR rules referenced here live in `IEC 61334-6:2000` §5 (identifier /
+//! length / contents) and §6 (encoding procedures); the transcription is under
+//! `doc/IEC61334-6-2000/` (index: `doc/REFERENCES.md`). Specific cases:
+//! §6.7 tagged types (`03-07-tagged-types.md`), §6.8 OPTIONAL/DEFAULT
+//! (`03-08-optional-default.md`).
 
 use crate::axdr::{get_length, put_length};
 use crate::data::{data_value, Codec};
@@ -166,9 +172,13 @@ fn read_n<const N: usize>(buf: &mut Reader<'_>) -> Result<[u8; N]> {
     Ok(arr)
 }
 
-/// Write an OPTIONAL presence flag (A-XDR §6.8): 0x00 absent, 0xFF present.
+/// Write an OPTIONAL presence flag / BOOLEAN (A-XDR): 0x00 absent/FALSE,
+/// 0x01 present/TRUE. Used both for `OPTIONAL` fields and for the
+/// `last-block` BOOLEAN of a data block (Green Book examples encode both as
+/// `01`; `0xFF` is not a valid A-XDR BOOLEAN).
+/// IEC 61334-6:2000 §6.2 / §6.8 — doc/IEC61334-6-2000/03-08-optional-default.md
 fn put_presence<B: WriteBuf>(buf: &mut B, present: bool) -> Result<usize> {
-    Ok(buf.put_u8(if present { 0xFF } else { 0x00 })?)
+    Ok(buf.put_u8(if present { 0x01 } else { 0x00 })?)
 }
 
 fn get_presence(buf: &mut Reader<'_>) -> Result<bool> {

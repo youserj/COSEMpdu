@@ -39,6 +39,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ex_ph_device"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cosempdu",
+ "dlms1",
+ "server",
+ "tcp-channel",
+ "tokio",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -125,6 +137,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tcp-channel"
+version = "0.1.0"
+dependencies = [
+ "cosempdu",
+ "server",
+ "tokio",
+]
+
+[[package]]
 name = "tcp-pc-server"
 version = "0.1.0"
 dependencies = [
@@ -133,6 +154,7 @@ dependencies = [
  "dlms1",
  "server",
  "static_cell",
+ "tcp-channel",
  "tokio",
 ]
 

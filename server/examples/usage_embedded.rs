@@ -8,7 +8,7 @@ use dlms1::common_data_types::DoubleLongUnsigned;
 use dlms1::ic::{AttributeAccessMode, AttributeKey, ClassId, InterfaceClass, Register};
 use dlms1::obis::ObisCode;
 
-use server::{Access, AttrDesc, AttrKind, AttrSpec, Server, Settings};
+use server::{Access, AttrDesc, AttrKind, AttrSpec, LogicalDevice, Pools, Settings, SERVER_SAP};
 
 static REG_OBJ: Register = Register::new(ObisCode::ACTIVE_ENERGY_IMPORT_TOTAL);
 static OBJ_PAIRS: [(&dyn InterfaceClass, ObisCode); 1] = server::objects![REG_OBJ];
@@ -17,11 +17,11 @@ static OBJECTS: &[&dyn InterfaceClass] = &server::merge_objects::<1>(&[], &OBJ_P
 static mut REGISTER: DoubleLongUnsigned = DoubleLongUnsigned(0);
 
 /// Default rights: public/reader can read, configurator can read+write.
-const RW: Access = Access {
-    public: AttributeAccessMode::ReadOnly,
-    reader: AttributeAccessMode::ReadOnly,
-    configurator: AttributeAccessMode::ReadAndWrite,
-};
+const RW: Access = Access::new(
+    AttributeAccessMode::ReadOnly,
+    AttributeAccessMode::ReadOnly,
+    AttributeAccessMode::ReadAndWrite,
+);
 
 static ATTRS: [AttrSpec; 1] = [AttrSpec {
     key: AttributeKey::new(REG_OBJ.obis, 2),
@@ -38,9 +38,14 @@ fn main() -> Result<(), server::Error> {
         MUT[0] = Some(&mut *core::ptr::addr_of_mut!(REGISTER));
     }
 
-    let server = Server::new(OBJECTS, &ROM_ATTRS, &[], unsafe {
-        &mut *core::ptr::addr_of_mut!(MUT)
-    });
+    let mut server = LogicalDevice::new(
+        OBJECTS,
+        &ROM_ATTRS,
+        &[],
+        unsafe { &mut *core::ptr::addr_of_mut!(MUT) },
+        SERVER_SAP,
+    );
+    let mut pools = Pools::<3, 3, 3>::new();
 
     let mut backing = [0u8; 128];
     let mut buf = ByteBuffer::new(&mut backing);
@@ -54,6 +59,8 @@ fn main() -> Result<(), server::Error> {
             },
             &mut Settings::reader(),
             &mut buf,
+            &mut pools.blocks,
+            &pools.dedicated,
         )
         .unwrap();
     println!("decoded: {:?}", buf.extract());

@@ -14,11 +14,13 @@ use cosempdu::error::Error;
 #[cfg(any(feature = "optical", feature = "tcp", feature = "ble"))]
 #[allow(async_fn_in_trait)]
 pub trait Channel {
-    /// Metadata of the received frame (header, payload length).
+    /// Metadata of the received frame (addresses/routing; no payload length).
     type Frame;
 
-    /// Read one WPDU: the header into frame metadata, the APDU into `buf`.
-    async fn read(&mut self, buf: &mut [u8]) -> Result<Self::Frame, Error>;
+    /// Read one WPDU: decode the frame metadata from the header, put the APDU into
+    /// `buf`. Returns the metadata and the number of valid APDU bytes written to
+    /// the start of `buf` — the frame itself carries no length.
+    async fn read(&mut self, buf: &mut [u8]) -> Result<(Self::Frame, usize), Error>;
 
     /// Write `data` (WPDU) to the medium.
     async fn write(&mut self, data: &[u8]) -> Result<(), Error>;

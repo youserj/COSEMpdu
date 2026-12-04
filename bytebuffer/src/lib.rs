@@ -176,7 +176,11 @@ impl<'a> ByteBuffer<'a> {
 
     /// Write a big-endian unsigned 16-bit integer and advance.
     pub fn put_u16(&mut self, value: u16) -> Result<usize> {
-        self.write(&value.to_be_bytes())
+        self.check_space(2, None)?;
+        self.data[self.pos] = (value >> 8) as u8;
+        self.data[self.pos + 1] = value as u8;
+        self.pos += 2;
+        Ok(2)
     }
 
     // -----------------------------------------------------------------------
@@ -491,7 +495,25 @@ impl<const N: usize> ArrayBuffer<N> {
 
     /// Write a big-endian unsigned 16-bit integer and advance.
     pub fn put_u16(&mut self, value: u16) -> Result<usize> {
-        self.write(&value.to_be_bytes())
+        self.check_space(2)?;
+        self.data[self.pos] = (value >> 8) as u8;
+        self.data[self.pos + 1] = value as u8;
+        self.pos += 2;
+        Ok(2)
+    }
+
+    /// Write a big-endian unsigned 16-bit integer at absolute `pos` (no advance).
+    ///
+    /// Faster than `write_at(&value.to_be_bytes(), pos)`: a single bounds check,
+    /// then two direct stores — no temporary `[u8; 2]` and no `copy_from_slice`.
+    /// Used to patch a length field after the payload has already been encoded.
+    pub fn put_u16_at(&mut self, value: u16, pos: usize) -> Result<usize> {
+        if pos > N || N - pos < 2 {
+            return Err(Error::NotEnoughSpace { needed: 2 });
+        }
+        self.data[pos] = (value >> 8) as u8;
+        self.data[pos + 1] = value as u8;
+        Ok(2)
     }
 
     /// Write bytes at absolute `pos` (no advance).
@@ -713,6 +735,22 @@ mod tests {
         assert_eq!(buf.get_u8().unwrap(), 0x01);
         assert_eq!(buf.get_u8().unwrap(), 0x02);
         assert_eq!(buf.pos(), 2);
+    }
+
+    #[test]
+    fn put_u16_at_patches_without_advancing() {
+        let mut buf = ArrayBuffer::<8>::new();
+        buf.write(&[0xAA, 0xBB, 0xCC, 0xDD]).unwrap();
+
+        // Patch bytes 1..3; the cursor stays at 4.
+        assert_eq!(buf.put_u16_at(0x1234, 1).unwrap(), 2);
+        assert_eq!(buf.pos(), 4);
+        assert_eq!(buf.as_bytes(), &[0xAA, 0x12, 0x34, 0xDD, 0, 0, 0, 0]);
+
+        // Less than 2 bytes of room (and beyond the end) is rejected.
+        assert!(buf.put_u16_at(1, 7).is_err());
+        assert!(buf.put_u16_at(1, 8).is_err());
+        assert!(buf.put_u16_at(1, 9).is_err());
     }
 
     #[test]

@@ -20,3 +20,14 @@ aes256 = []
 ecdsa_p256 = ["cosempdu/ecdsa_p256"]
 ecdsa_p384 = ["cosempdu/ecdsa_p384"]
 association_ln_v2 = ["cosempdu/association_ln_v2"]
+# HLS authentication mechanism 5 (GMAC): our own AES-128 + GMAC + AES-128 key
+# wrap (RFC 3394), no external crypto crates. See `crypto.rs`.
+hls-gmac = []
+# `get-response-with-datablock` / `get-request-next` (conformance bit 11).
+# Requires a non-empty block pool: `Pools<D, BT, H>` with `BT > 0`
+# (checked by `Dispatcher::new`).
+block_transfer_with_get_or_read = []
+# Testing / very constrained builds: shrink `TX_BUF` to 120 bytes (block transfer
+# then uses smaller blocks; still fits a ciphered AARE). Enabled by
+# `tcp-pc-server` via `--features tx-buf-120`.
+tx-buf-120 = []

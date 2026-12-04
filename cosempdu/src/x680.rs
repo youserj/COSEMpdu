@@ -4,6 +4,10 @@
 //! names) shared by the concrete codecs (`x690`, `acse`). The abstract
 //! `Value` types and constraint specifications are deliberately not modeled
 //! here: the DLMS/COSEM PDUs are represented by their own concrete types.
+//!
+//! In A-XDR these tags are only emitted where the encoding requires an
+//! identifier (CHOICE alternatives, OPTIONAL/DEFAULT, explicit tagging):
+//! see `IEC 61334-6:2000` §6.7 — `doc/IEC61334-6-2000/03-07-tagged-types.md`.
 
 use crate::Result;
 use bytebuffer::{Reader, WriteBuf};

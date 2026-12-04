@@ -2,7 +2,7 @@
 //!
 //! Mirrors `src/COSEMpdu/data.py`: a single [`Data`] choice type carrying every
 //! COSEM base data type. Each variant maps to the implicit tag number used by
-//! A-XDR (IEC 61334-6 §6.6).
+//! A-XDR (IEC 61334-6:2000 §6.6 "CHOICE" — doc/IEC61334-6-2000/03-06-choice.md).
 
 use crate::axdr::{
     get_bit_string, get_length, get_octet_string, get_string, put_bit_string, put_length,
@@ -260,6 +260,49 @@ pub trait Codec: Send + Sync {
         let mut value = Self::default();
         value.assign(&data)?;
         Ok(value)
+    }
+
+    /// Encode the window `[offset, offset + max)` of the A-XDR encoding into
+    /// `buf`, returning `(bytes_written, last_block)`; `None` if windowed
+    /// encoding is not supported for this value.
+    ///
+    /// This is the encoder behind `get-response-with-datablock` for plain values.
+    /// The default is `None`: small values (scalars, small composites) always fit a
+    /// normal response and never need block transfer, so keeping the default tiny
+    /// avoids a per-type monomorphised encoder (ROM). Large types (`OctetString`,
+    /// `ArrayOwned`, …) override it with a real windowed encoder.
+    fn put_block(
+        &self,
+        _offset: usize,
+        _max: usize,
+        _buf: &mut ByteBuffer<'_>,
+    ) -> Option<Result<(usize, bool)>> {
+        None
+    }
+}
+
+/// Copy `chunk` — whose first byte sits at logical position `chunk_pos` — into
+/// `buf`, clipped to the logical window `[offset, offset + max)`.
+///
+/// Shared by the windowed encoders ([`Codec::put_block`] implementations):
+/// returns the number of bytes written (0 if the chunk does not intersect the
+/// window).
+pub fn put_window(
+    chunk: &[u8],
+    chunk_pos: usize,
+    offset: usize,
+    max: usize,
+    buf: &mut ByteBuffer<'_>,
+) -> Result<usize> {
+    let win_end = offset.saturating_add(max);
+    let chunk_end = chunk_pos.saturating_add(chunk.len());
+    let lo = chunk_pos.max(offset);
+    let hi = chunk_end.min(win_end);
+    if lo < hi {
+        buf.write(&chunk[lo - chunk_pos..hi - chunk_pos])
+            .map_err(Error::ByteBufferError)
+    } else {
+        Ok(0)
     }
 }
 

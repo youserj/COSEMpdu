@@ -14,19 +14,6 @@ use crate::ic::{
 };
 use crate::obis::ObisCode;
 
-/// Standard client_SAP (Service Access Point) values for client access levels.
-///
-/// `HLS` (High Level Security, `0x40`) is not used yet — it is planned
-/// as a separate `feature` (authenticated/encrypted sessions).
-pub mod client_sap {
-    /// Public client.
-    pub const PUBLIC: u8 = 0x10;
-    /// Reader.
-    pub const READER: u8 = 0x20;
-    /// Configurator.
-    pub const CONFIGURATOR: u8 = 0x30;
-}
-
 /// Attribute 1 — `logical_name` (octet-string).
 pub const ATTR_LOGICAL_NAME: i8 = 1;
 /// Attribute 2 — `object_list` (`object_list_type`).
@@ -463,15 +450,6 @@ pub trait ObjectListSource {
     fn method(&self, index: usize, item: usize) -> (i8, MethodAccessMode);
 }
 
-/// Methods advertised in `object_list` (Association LN v1).
-pub const OBJECT_LIST_METHODS: [(i8, MethodAccessMode); 2] = [
-    (METHOD_REPLY_TO_HLS_AUTHENTICATION, MethodAccessMode::Access),
-    (
-        METHOD_CHANGE_HLS_SECRET,
-        MethodAccessMode::AuthenticatedAccess,
-    ),
-];
-
 fn put_sink_length<S: ObjectListSink>(sink: &mut S, value: usize) -> cosempdu::Result<()> {
     if value <= 0x7F {
         return sink.write(&[value as u8]);
@@ -538,13 +516,6 @@ pub fn write_object_list<S: ObjectListSink, P: ObjectListSource>(
         }
     }
     Ok(())
-}
-
-impl AssociationLn {
-    /// Methods advertised in `object_list` (Association LN v1).
-    pub const fn object_list_methods() -> &'static [(i8, MethodAccessMode)] {
-        &OBJECT_LIST_METHODS
-    }
 }
 
 /// `context_name_structure ::= structure { ... }` — the arc labels of the
@@ -775,11 +746,35 @@ pub const MECHANISM_NAME_VALIDATOR: &dyn Validator = &MechanismNameValidator;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssociationLn {
     pub obis: ObisCode,
+    /// `client_SAP` of this association instance — the first field of
+    /// `associated_partners_id` (attr 3). `None` for a bare class reference
+    /// ([`AssociationLn::new`], used to build attribute/method keys), because
+    /// keys and access rights do not depend on the instance addressing.
+    client_sap: Option<u8>,
 }
 
 impl AssociationLn {
+    /// Association LN class reference: OBIS only (attribute/method keys).
     pub const fn new(obis: ObisCode) -> Self {
-        AssociationLn { obis }
+        AssociationLn {
+            obis,
+            client_sap: None,
+        }
+    }
+
+    /// Association LN instance: OBIS + the `client_SAP` it is addressed by. Its
+    /// `associated_partners_id` (attr 3) is `{ client_SAP, server_SAP }`.
+    pub const fn with_client_sap(obis: ObisCode, client_sap: u8) -> Self {
+        AssociationLn {
+            obis,
+            client_sap: Some(client_sap),
+        }
+    }
+
+    /// `client_SAP` of the instance (part of `associated_partners_id`, attr 3),
+    /// `None` for a bare class reference.
+    pub const fn client_sap(&self) -> Option<u8> {
+        self.client_sap
     }
 
     /// Key of the `object_list` attribute.

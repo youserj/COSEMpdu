@@ -121,14 +121,6 @@ fn put_explicit_octet_string<B: WriteBuf>(buf: &mut B, number: u8, bytes: &[u8])
     })
 }
 
-fn put_explicit_integer(buf: &mut ByteBuffer<'_>, number: u8, value: i64) -> Result<usize> {
-    with_content(buf, &ctx(number, true), |b| {
-        with_content(b, &Tag::universal(UniversalTag::Integer), |ib| {
-            put_signed(ib, value)
-        })
-    })
-}
-
 fn put_explicit_u8<B: WriteBuf>(buf: &mut B, number: u8, value: u8) -> Result<usize> {
     with_content(buf, &ctx(number, true), |b| {
         with_content(b, &Tag::universal(UniversalTag::Integer), |ib| {
@@ -230,6 +222,11 @@ impl SystemTitle {
     /// Usually these are ASCII characters, but DLMS allows any octets.
     pub const fn get_man_id(&self) -> [u8; 3] {
         [self.0[0], self.0[1], self.0[2]]
+    }
+
+    /// The raw 8 bytes of the system title.
+    pub const fn as_bytes(&self) -> &[u8; 8] {
+        &self.0
     }
 
     /// Returns the unique ID (last 5 bytes).

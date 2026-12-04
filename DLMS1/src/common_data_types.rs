@@ -382,9 +382,55 @@ impl<const N: usize> core::fmt::Debug for OctetString<N> {
     }
 }
 
+/// Windowed A-XDR encode of an octet-string-like value (`tag + length + bytes`).
+///
+/// IEC 61334-6:2000 §6.5 — doc/IEC61334-6-2000/03-05-byte-string.md.
+///
+/// Shared by [`OctetString`] / [`OctetStringSized`] for block transfer: writes the
+/// bytes of the full encoding that fall into `[offset, offset + max)` and returns
+/// `(bytes_written, last_block)`.
+fn put_octet_string_block(
+    tag: u8,
+    data: &[u8],
+    offset: usize,
+    max: usize,
+    buf: &mut ByteBuffer<'_>,
+) -> Option<cosempdu::Result<(usize, bool)>> {
+    let mut header = [0u8; 1 + 9];
+    let mut hb = ByteBuffer::new(&mut header);
+    let hlen = match (|| -> cosempdu::Result<usize> {
+        let mut n = hb.put_u8(tag)?;
+        n += put_length(&mut hb, data.len())?;
+        Ok(n)
+    })() {
+        Ok(n) => n,
+        Err(e) => return Some(Err(e)),
+    };
+    let total = hlen + data.len();
+    let mut written = 0usize;
+    match cosempdu::data::put_window(&header[..hlen], 0, offset, max, buf) {
+        Ok(n) => written += n,
+        Err(e) => return Some(Err(e)),
+    }
+    match cosempdu::data::put_window(data, hlen, offset, max, buf) {
+        Ok(n) => written += n,
+        Err(e) => return Some(Err(e)),
+    }
+    Some(Ok((written, offset.saturating_add(written) >= total)))
+}
+
 impl<const N: usize> Codec for OctetString<N> {
     fn put(&self, buf: &mut ByteBuffer<'_>) -> cosempdu::Result<usize> {
         Data::OctetString(&self.buf[..self.len]).put(buf)
+    }
+
+    fn put_block(
+        &self,
+        offset: usize,
+        max: usize,
+        buf: &mut ByteBuffer<'_>,
+    ) -> Option<cosempdu::Result<(usize, bool)>> {
+        put_octet_string_block(0x09, &self.buf[..self.len], offset, max, buf)
     }
 
     fn octet_string(&self) -> Option<&[u8]> {
@@ -477,6 +523,15 @@ impl<const N: usize> Default for OctetStringSized<N> {
 impl<const N: usize> Codec for OctetStringSized<N> {
     fn put(&self, buf: &mut ByteBuffer<'_>) -> cosempdu::Result<usize> {
         Data::OctetString(&self.0).put(buf)
+    }
+
+    fn put_block(
+        &self,
+        offset: usize,
+        max: usize,
+        buf: &mut ByteBuffer<'_>,
+    ) -> Option<cosempdu::Result<(usize, bool)>> {
+        put_octet_string_block(0x09, &self.0, offset, max, buf)
     }
 
     fn octet_string(&self) -> Option<&[u8]> {
@@ -744,6 +799,8 @@ impl<const N: usize> Codec for CompactArray<N> {
 
 /// `array` of `T` — borrowed read-only view (A-XDR array encoding).
 ///
+/// IEC 61334-6:2000 §6.10 — doc/IEC61334-6-2000/03-10-sequence-of.md.
+///
 /// `T` only needs to be encodable ([`Encodable`]); a zero-copy view for static
 /// (read-only) arrays such as the Association LN `object_list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -879,6 +936,60 @@ impl<T: Codec, const N: usize> Codec for ArrayOwned<T, N> {
         Ok(written)
     }
 
+    fn put_block(
+        &self,
+        offset: usize,
+        max: usize,
+        buf: &mut ByteBuffer<'_>,
+    ) -> Option<cosempdu::Result<(usize, bool)>> {
+        // Each element must fit this scratch to be length-measured; larger
+        // elements make the array non-windowable (the caller falls back).
+        const SCRATCH: usize = 64;
+
+        let mut header = [0u8; 1 + 9];
+        let mut hb = ByteBuffer::new(&mut header);
+        let hlen = match (|| -> cosempdu::Result<usize> {
+            let mut n = hb.put_u8(1)?; // array tag
+            n += put_length(&mut hb, self.len)?;
+            Ok(n)
+        })() {
+            Ok(n) => n,
+            Err(e) => return Some(Err(e)),
+        };
+
+        // Pass 1: total length and element-size check.
+        let mut total = hlen;
+        for item in &self.buf[..self.len] {
+            let mut scratch = [0u8; SCRATCH];
+            let ilen = match item.put(&mut ByteBuffer::new(&mut scratch)) {
+                Ok(n) => n,
+                Err(_) => return None,
+            };
+            total += ilen;
+        }
+
+        // Pass 2: emit the window.
+        let mut written = 0usize;
+        match cosempdu::data::put_window(&header[..hlen], 0, offset, max, buf) {
+            Ok(n) => written += n,
+            Err(e) => return Some(Err(e)),
+        }
+        let mut pos = hlen;
+        for item in &self.buf[..self.len] {
+            let mut scratch = [0u8; SCRATCH];
+            let ilen = match item.put(&mut ByteBuffer::new(&mut scratch)) {
+                Ok(n) => n,
+                Err(_) => return None, // pass 1 succeeded, so this is unreachable
+            };
+            match cosempdu::data::put_window(&scratch[..ilen], pos, offset, max, buf) {
+                Ok(n) => written += n,
+                Err(e) => return Some(Err(e)),
+            }
+            pos += ilen;
+        }
+        Some(Ok((written, offset.saturating_add(written) >= total)))
+    }
+
     fn assign(&mut self, data: &Data<'_>) -> cosempdu::Result<()> {
         let items = data.as_array().ok_or(cosempdu::Error::TagNumber {
             expected: 1,
@@ -975,6 +1086,56 @@ mod tests {
         assert_eq!(&decoded.buf[..decoded.len], b"hello");
     }
 
+    /// Decode A-XDR byte sequences from the standard / real captures and
+    /// re-encode them byte-for-byte (tag + length + content).
+    #[test]
+    fn known_axdr_values() {
+        fn known<T: Codec + Default + PartialEq + core::fmt::Debug>(bytes: &[u8], expected: T) {
+            let mut arena_storage = [core::mem::MaybeUninit::uninit(); 8];
+            let mut arena = Arena::new(&mut arena_storage);
+            let mut reader = Reader::new(bytes);
+            let decoded: T = T::get(&mut reader, &mut arena).unwrap();
+            assert_eq!(decoded, expected);
+            assert_eq!(reader.pos(), bytes.len(), "trailing bytes");
+
+            let mut backing = [0u8; 256];
+            let n = {
+                let mut buf = ByteBuffer::new(&mut backing);
+                decoded.put(&mut buf).unwrap()
+            };
+            assert_eq!(&backing[..n], bytes, "re-encoding differs");
+        }
+
+        // octet-string: tag 9, length 3, `01 02 03`.
+        known(
+            &[0x09, 0x03, 0x01, 0x02, 0x03],
+            OctetString::<8>::new(&[1, 2, 3]),
+        );
+
+        // visible-string: tag 10, length 3, "ABC".
+        let mut visible = VisibleString::<8>::default();
+        visible.assign(&Data::VisibleString("ABC")).unwrap();
+        known(&[0x0A, 0x03, b'A', b'B', b'C'], visible);
+
+        // compact-array: tag 19, contents-description 7 + octet-string `01 02 03`.
+        known(
+            &[0x13, 0x07, 0x03, 0x01, 0x02, 0x03],
+            CompactArray::<8> {
+                contents_description: 7,
+                array_contents: [1, 2, 3, 0, 0, 0, 0, 0],
+                len: 3,
+            },
+        );
+
+        // Long-form length: octet-string of 128 bytes `00..7F` → `09 81 80 ...`.
+        let mut long = [0u8; 3 + 128];
+        long[..3].copy_from_slice(&[0x09, 0x81, 0x80]);
+        for (i, b) in long[3..].iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        known(&long, OctetString::<128>::new(&long[3..]));
+    }
+
     #[test]
     fn compound_roundtrip() {
         // BitString
@@ -1040,5 +1201,72 @@ mod tests {
         b.assign(&data).unwrap();
         assert_eq!(b.len(), 3);
         assert_eq!(b.as_slice(), &[Unsigned(7), Unsigned(8), Unsigned(9)][..]);
+    }
+
+    #[test]
+    fn put_block_reassembles_octet_string() {
+        let data = [0x11u8; 300];
+        let mut value = OctetString::<300>::default();
+        assert!(value.assign(&Data::OctetString(&data)).is_ok());
+
+        let mut full = [0u8; 320];
+        let full_n = {
+            let mut b = ByteBuffer::new(&mut full);
+            value.put(&mut b).unwrap()
+        };
+        assert_eq!(full_n, 1 + 3 + data.len()); // tag + length(300) + data
+
+        let capacity = 32usize;
+        let mut out = [0u8; 320];
+        let mut out_n = 0usize;
+        let mut offset = 0usize;
+        loop {
+            let mut block = [0u8; 32];
+            let (n, last) = {
+                let mut b = ByteBuffer::new(&mut block);
+                value.put_block(offset, capacity, &mut b).unwrap().unwrap()
+            };
+            assert!(n > 0 && n <= capacity);
+            out[out_n..out_n + n].copy_from_slice(&block[..n]);
+            out_n += n;
+            if last {
+                break;
+            }
+            offset += capacity;
+        }
+        assert_eq!(&out[..out_n], &full[..full_n]);
+    }
+
+    #[test]
+    fn put_block_reassembles_array_owned() {
+        let value = ArrayOwned::<Unsigned, 4>::try_new(&[Unsigned(10), Unsigned(20), Unsigned(30)])
+            .unwrap();
+
+        let mut full = [0u8; 16];
+        let full_n = {
+            let mut b = ByteBuffer::new(&mut full);
+            value.put(&mut b).unwrap()
+        };
+
+        // Small capacity forces block boundaries to split elements.
+        let capacity = 3usize;
+        let mut out = [0u8; 16];
+        let mut out_n = 0usize;
+        let mut offset = 0usize;
+        loop {
+            let mut block = [0u8; 8];
+            let (n, last) = {
+                let mut b = ByteBuffer::new(&mut block);
+                value.put_block(offset, capacity, &mut b).unwrap().unwrap()
+            };
+            assert!(n > 0 && n <= capacity);
+            out[out_n..out_n + n].copy_from_slice(&block[..n]);
+            out_n += n;
+            if last {
+                break;
+            }
+            offset += capacity;
+        }
+        assert_eq!(&out[..out_n], &full[..full_n]);
     }
 }

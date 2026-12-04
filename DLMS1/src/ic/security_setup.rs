@@ -5,7 +5,7 @@ use cosempdu::data::{Data, FromStructure};
 use crate::error::{Error, Result};
 use crate::ic::{
     AttributeInfo, AttributeKey, AttributeType, ClassId, Classifier, CommonDataType,
-    InterfaceClass, Validator, V1,
+    InterfaceClass, MethodKey, Validator, V1,
 };
 use crate::obis::ObisCode;
 
@@ -19,6 +19,13 @@ pub const ATTR_CLIENT_SYSTEM_TITLE: i8 = 4;
 pub const ATTR_SERVER_SYSTEM_TITLE: i8 = 5;
 /// Attribute 6 — `certificates` (array of `certificate_info`).
 pub const ATTR_CERTIFICATES: i8 = 6;
+
+/// Method 1 — `security_activate` (data).
+pub const METHOD_SECURITY_ACTIVATE: i8 = 1;
+/// Method 2 — `key_transfer` (data).
+pub const METHOD_KEY_TRANSFER: i8 = 2;
+/// Method 3 — `key_agreement` (data).
+pub const METHOD_KEY_AGREEMENT: i8 = 3;
 
 /// Bits of the `security_policy` enum (interpreted as an unsigned bitmask).
 pub mod security_policy {
@@ -239,6 +246,11 @@ impl SecuritySetup {
     /// Key of the `certificates` attribute.
     pub const fn certificates(&self) -> AttributeKey {
         AttributeKey::new(self.obis, ATTR_CERTIFICATES)
+    }
+
+    /// Key of the `key_transfer` method (method 2).
+    pub const fn key_transfer(&self) -> MethodKey {
+        MethodKey::new(self.obis, METHOD_KEY_TRANSFER)
     }
 }
 

@@ -1,4 +1,4 @@
-//! Example of using `Server`: attributes in a ROM table + object catalog.
+//! Example of using `LogicalDevice`: attributes in a ROM table + object catalog.
 
 use cosempdu::apdu::{CosemAttributeDescriptor, InvokeIdAndPriority};
 use cosempdu::buffer::ByteBuffer;
@@ -8,7 +8,7 @@ use dlms1::common_data_types::DoubleLongUnsigned;
 use dlms1::ic::{AttributeAccessMode, AttributeKey, ClassId, DataObject, InterfaceClass, Register};
 use dlms1::obis::ObisCode;
 
-use server::{Access, AttrDesc, AttrKind, AttrSpec, Server, Settings};
+use server::{Access, AttrDesc, AttrKind, AttrSpec, LogicalDevice, Pools, Settings, SERVER_SAP};
 
 // Object catalog (ROM).
 static SERIAL_OBJ: DataObject = DataObject::new(ObisCode::new(0, 0, 96, 1, 0, 255));
@@ -21,11 +21,11 @@ static SN: DoubleLongUnsigned = DoubleLongUnsigned(123456);
 static mut REGISTER: DoubleLongUnsigned = DoubleLongUnsigned(230000);
 
 /// Default rights: public/reader can read, configurator can read+write.
-const RW: Access = Access {
-    public: AttributeAccessMode::ReadOnly,
-    reader: AttributeAccessMode::ReadOnly,
-    configurator: AttributeAccessMode::ReadAndWrite,
-};
+const RW: Access = Access::new(
+    AttributeAccessMode::ReadOnly,
+    AttributeAccessMode::ReadOnly,
+    AttributeAccessMode::ReadAndWrite,
+);
 
 // ROM attribute table (sorted by key; OBIS resolves to the object index).
 static ATTRS: [AttrSpec; 2] = [
@@ -50,9 +50,14 @@ fn main() -> Result<(), server::Error> {
     unsafe {
         MUT[0] = Some(&mut *core::ptr::addr_of_mut!(REGISTER));
     }
-    let mut server = Server::new(OBJECTS, &ROM_ATTRS, &CODECS, unsafe {
-        &mut *core::ptr::addr_of_mut!(MUT)
-    });
+    let mut server = LogicalDevice::new(
+        OBJECTS,
+        &ROM_ATTRS,
+        &CODECS,
+        unsafe { &mut *core::ptr::addr_of_mut!(MUT) },
+        SERVER_SAP,
+    );
+    let mut pools = Pools::<3, 3, 3>::new();
 
     // GET (reads as Reader)
     {
@@ -68,6 +73,8 @@ fn main() -> Result<(), server::Error> {
                 },
                 &mut Settings::reader(),
                 &mut buf,
+                &mut pools.blocks,
+                &pools.dedicated,
             )
             .unwrap();
         println!("register response: {:?}", buf.extract());
@@ -103,6 +110,8 @@ fn main() -> Result<(), server::Error> {
                 },
                 &mut Settings::public(),
                 &mut buf,
+                &mut pools.blocks,
+                &pools.dedicated,
             )
             .unwrap();
         println!("register response (after SET): {:?}", buf.extract());
@@ -122,6 +131,8 @@ fn main() -> Result<(), server::Error> {
                 },
                 &mut Settings::public(),
                 &mut buf,
+                &mut pools.blocks,
+                &pools.dedicated,
             )
             .unwrap();
         println!("serial response: {:?}", buf.extract());

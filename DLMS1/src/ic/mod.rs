@@ -24,7 +24,7 @@ use crate::error::{Error, Result};
 use crate::obis::ObisCode;
 
 pub use association_ln::{
-    client_sap, AccessRight, AccessSelectors, ArrayInteger, AssociationLn, AssociationStatus,
+    AccessRight, AccessSelectors, ArrayInteger, AssociationLn, AssociationStatus,
     AttributeAccessItem, AttributeAccessMode, ContextName, ContextNameStructure, MechanismName,
     MechanismNameStructure, MethodAccessItem, MethodAccessMode, ObjectList, ObjectListElement,
     ObjectListElementInfo, ObjectListSink, ObjectListSource, CONTEXT_NAME_VALIDATOR,
@@ -191,7 +191,8 @@ impl MethodKey {
     }
 }
 
-/// COSEM common data type (values coincide with the A-XDR implicit tags).
+/// COSEM common data type (values coincide with the A-XDR implicit tags;
+/// `IEC 61334-6:2000` §6.6 — `doc/IEC61334-6-2000/03-06-choice.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CommonDataType {

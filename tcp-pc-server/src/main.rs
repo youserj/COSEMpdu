@@ -5,29 +5,39 @@
 //! then a loop processing xDLMS requests (GET) until close/timeout.
 //!
 //! Each connection owns its own `Session` (buffers `rx`/`tx`), so
-//! read/process/write proceed without holding the `Server` mutex over network I/O —
+//! read/process/write proceed without holding the `LogicalDevice` mutex over network I/O —
 //! the mutex is taken only for the short parse/encode phase.
+//!
+//! The TCP transport (`Channel`/`Listener`) lives in the separate `tcp-channel`
+//! crate: this binary demonstrates an OS application (std + tokio), while the
+//! `server` core stays transport-agnostic and `no_std`-friendly.
+//!
+//! The `Session` starts unbound; `server::Dispatcher` routes the first WPDU to the
+//! server owning its `destination wPort` (`server_SAP`) and binds the session, so
+//! several logical devices can share this listener and one device-wide `Pools`.
+//!
+//! By default the server uses a small **120-byte `TX_BUF`** (feature
+//! `tx-buf-120`), so large responses go through `get-response-with-datablock`
+//! while a ciphered AARE (`LN_WITH_CIPHERING`, ~95 bytes) still fits. Run
+//! `cargo run -p tcp-pc-server --no-default-features` for the full-size buffer.
 
 use anyhow::{anyhow, Result};
 #[cfg(test)]
 use cosempdu::apdu::Conformance;
-use cosempdu::buffer::Reader;
 use cosempdu::data::Codec;
-use cosempdu::error::Error as CosemError;
 use dlms1::common_data_types::{DoubleLongUnsigned, OctetString, Unsigned};
 use dlms1::ic::{
     AttributeAccessMode, AttributeKey, Clock, DataObject, InterfaceClass, Register, ScalUnit,
 };
 use dlms1::obis::ObisCode;
 use server::{
-    Access, AttrDesc, AttrKind, AttrSpec, Channel, Listener, Media, Server, Session, SessionState,
-    Wrapper,
+    Access, AttrDesc, AttrKind, AttrSpec, Channel, Listener, LogicalDevice, Media, Pools,
+    SecurityKeys, Session, TransportRef, SERVER_SAP,
 };
 use static_cell::StaticCell;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tcp_channel::{TcpChannel, TcpListener};
 use tokio::sync::Mutex;
 
 /// Idle read timeout for a connection.
@@ -45,6 +55,46 @@ const BIND_ADDR: &str = "127.0.0.1:4059";
 /// Number of concurrent DLMS sessions (compile-time; transport pools follow this `N`).
 const MAX_SESSIONS: usize = 3;
 
+/// Shared physical-device state: the logical device(s) and the device-wide pools.
+///
+/// A physical device may hold several `LogicalDevice`s (each with its own
+/// `server_SAP`); `Dispatcher` routes a WPDU to the logical device owning its
+/// `destination wPort` and uses one shared `Pools` for all of them. With a single
+/// logical device this is only a uniform entry point (the dispatcher also handles
+/// the bind-on-first-WPDU step).
+type PhysicalDevice = server::PhysicalDevice<1, MAX_SESSIONS>;
+
+type SharedPhysicalDevice = Arc<Mutex<PhysicalDevice>>;
+
+// --- HLS GMAC (mechanism 5) authentication material (demo/test values) ---
+//
+// Security suite 0 (AES-GCM-128); security control byte SC = 0x10. The client
+// must use the same values (see `doc/hls_gmac.md`). These keys are for a local
+// test server only — provision real keys per device.
+
+/// Global unicast encryption key (GUEK) = GMAC block-cipher key `EK`.
+const GUEK: [u8; 16] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+];
+/// Global authentication key (GAK) = GMAC authentication key `AK`.
+const GAK: [u8; 16] = [
+    0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF,
+];
+/// Master key (KEK) used by `key_transfer` to wrap GUEK/GAK.
+const KEK: [u8; 16] = [
+    0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF,
+];
+
+/// Uppercase hex string (startup parameter banner).
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02X}");
+    }
+    s
+}
+
 /// Application objects (on top of the default `server::OBJECTS` catalog).
 static DATA_OBJ: DataObject = DataObject::new(ObisCode::new(0, 0, 96, 1, 0, 255));
 static DATA_OBJ2: DataObject = DataObject::new(ObisCode::new(0, 0, 96, 1, 1, 255));
@@ -52,13 +102,16 @@ static REG_OBJ: Register = Register::new(ObisCode::ACTIVE_ENERGY_IMPORT_TOTAL);
 static CLOCK_OBJ: Clock = Clock::new(ObisCode::CLOCK);
 
 /// Application `(object, OBIS)` pairs — compile-time input for `server::merge_objects`.
+/// The standard `Invocation counter` object (`0.0.43.1.1.255`) is already part of
+/// the default catalog (under the ciphering features).
 const APP_OBJECTS: [(&dyn InterfaceClass, ObisCode); 4] =
     server::objects![DATA_OBJ, DATA_OBJ2, REG_OBJ, CLOCK_OBJ];
 
 /// Full catalog: default (`server::OBJECTS`) + application objects,
 /// sorted by OBIS (compile-time).
-static OBJECTS: &[&dyn InterfaceClass] =
-    &server::merge_objects::<10>(server::OBJECTS, &APP_OBJECTS);
+static OBJECTS: &[&dyn InterfaceClass] = &server::merge_objects::<
+    { server::OBJECTS.len() + APP_OBJECTS.len() },
+>(server::OBJECTS, &APP_OBJECTS);
 
 /// Register `value` attribute (read-only, 100).
 static DATA_VALUE2: OctetString<10> = OctetString::new(b"hello");
@@ -68,159 +121,190 @@ static REG_VALUE: DoubleLongUnsigned = DoubleLongUnsigned(100);
 
 /// Application attributes (on top of the default `server::ATTRS`; any order —
 /// sorting is done in `server::merge_attrs`). OBIS is taken from the object.
-static APP_ATTRS: &[AttrSpec] = &[
+const APP_ATTRS: &[AttrSpec] = &[
     AttrSpec {
         key: AttributeKey::new(DATA_OBJ.obis, 2),
-        access: Access {
-            public: AttributeAccessMode::ReadOnly,
-            reader: AttributeAccessMode::NoAccess,
-            configurator: AttributeAccessMode::WriteOnly,
-        },
+        access: Access::new(
+            AttributeAccessMode::ReadOnly,
+            AttributeAccessMode::NoAccess,
+            AttributeAccessMode::WriteOnly,
+        ),
         kind: AttrKind::Persistent(5),
     },
     AttrSpec {
         key: AttributeKey::new(DATA_OBJ2.obis, 2),
-        access: Access {
-            public: AttributeAccessMode::ReadOnly,
-            reader: AttributeAccessMode::NoAccess,
-            configurator: AttributeAccessMode::WriteOnly,
-        },
+        access: Access::new(
+            AttributeAccessMode::ReadOnly,
+            AttributeAccessMode::NoAccess,
+            AttributeAccessMode::WriteOnly,
+        ),
         kind: AttrKind::Static(&DATA_VALUE2),
     },
     AttrSpec {
         key: AttributeKey::new(REG_OBJ.obis, 2),
-        access: Access {
-            public: AttributeAccessMode::ReadOnly,
-            reader: AttributeAccessMode::NoAccess,
-            configurator: AttributeAccessMode::WriteOnly,
-        },
+        access: Access::new(
+            AttributeAccessMode::ReadOnly,
+            AttributeAccessMode::NoAccess,
+            AttributeAccessMode::WriteOnly,
+        ),
         kind: AttrKind::Static(&REG_VALUE),
     },
     AttrSpec {
         key: AttributeKey::new(REG_OBJ.obis, 3),
-        access: Access {
-            public: AttributeAccessMode::ReadOnly,
-            reader: AttributeAccessMode::NoAccess,
-            configurator: AttributeAccessMode::WriteOnly,
-        },
+        access: Access::new(
+            AttributeAccessMode::ReadOnly,
+            AttributeAccessMode::NoAccess,
+            AttributeAccessMode::WriteOnly,
+        ),
         kind: AttrKind::Static(&REG_SU),
     },
 ];
 
 /// Full registry: default (`server::ATTRS`) + application attributes; OBIS is resolved
 /// to the object index, sorted by key (compile-time).
-static ATTRS: &[AttrDesc] =
-    &server::merge_attrs::<32>(server::OBJECTS, &APP_OBJECTS, server::ATTRS, APP_ATTRS);
+static ATTRS: &[AttrDesc] = &server::merge_attrs::<{ server::ATTRS.len() + APP_ATTRS.len() }>(
+    server::OBJECTS,
+    &APP_OBJECTS,
+    server::ATTRS,
+    APP_ATTRS,
+);
 
-/// ROM codec array for Static attributes (in `server::ATTRS` + `APP_ATTRS` order).
-static CODECS: &[&dyn Codec] = &server::merge_codecs::<11>(server::ATTRS, APP_ATTRS);
+/// ROM codec array for Static attributes.
+static CODECS: &[&dyn Codec] = &server::merge_codecs::<
+    { server::static_attr_count(server::ATTRS) + server::static_attr_count(APP_ATTRS) },
+>(server::ATTRS, APP_ATTRS);
 
 /// Method registry resolved against the merged object catalog.
-static METHODS: [server::MethodDesc; 2] =
-    server::merge_methods::<2>(server::OBJECTS, &APP_OBJECTS, server::METHODS, &[]);
+static METHODS: [server::MethodDesc; server::METHOD_COUNT] =
+    server::merge_methods::<{ server::METHOD_COUNT }>(
+        server::OBJECTS,
+        &APP_OBJECTS,
+        server::METHODS,
+        &[],
+    );
 
 static mut MUT: [Option<&'static mut dyn Codec>; 6] = [None, None, None, None, None, None];
 
-/// TCP channel over tokio: reads/writes a complete WPDU (Wrapper framing).
-///
-/// Reads are wrapped in a timeout (`read_timeout`, default 120 s): while idle
-/// the read fails, and the caller resets the session to Idle.
-pub struct TcpChannel {
-    stream: TcpStream,
-    read_timeout: Duration,
+/// NVM offset of the GUEK invocation-counter record (`NVM_IC_LEN` bytes).
+const NVM_IC_OFFSET: usize = 0x1000;
+
+/// Minimal file-backed NVM for the demo: a fixed-size sparse file, read/written
+/// at absolute offsets. A short/blank file reads as `0xFF` (uninitialised record).
+struct FileNvm {
+    file: std::fs::File,
 }
 
-impl TcpChannel {
-    pub fn new(stream: TcpStream) -> Self {
-        Self {
-            stream,
-            read_timeout: Duration::from_secs(READ_TIMEOUT_SECS),
+impl FileNvm {
+    fn open(path: &str) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        Ok(Self { file })
+    }
+}
+
+impl server::Nvm for FileNvm {
+    fn load(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), server::Error> {
+        use std::io::{Read, Seek, SeekFrom};
+        self.file
+            .seek(SeekFrom::Start(offset as u64))
+            .map_err(|_| server::Error::Storage("seek"))?;
+        if self.file.read_exact(buf).is_err() {
+            // Short/blank file: report an uninitialised record.
+            buf.fill(0xFF);
         }
-    }
-
-    /// Override the read timeout (default 120 s).
-    pub fn set_read_timeout(&mut self, timeout: Duration) {
-        self.read_timeout = timeout;
-    }
-
-    /// Read exactly `buf.len()` bytes with the read timeout.
-    async fn read_exact_timeout(&mut self, buf: &mut [u8]) -> Result<(), CosemError> {
-        tokio::time::timeout(self.read_timeout, self.stream.read_exact(buf))
-            .await
-            .map_err(|_| CosemError::Message("tcp read timeout"))?
-            .map_err(|_| CosemError::Message("tcp read failed"))?;
         Ok(())
     }
-}
 
-impl Channel for TcpChannel {
-    type Frame = Wrapper;
-
-    async fn read(&mut self, buf: &mut [u8]) -> Result<Wrapper, CosemError> {
-        // Wrapper header (8 bytes) goes straight into buf; the APDU overwrites it afterwards.
-        if buf.len() < 8 {
-            return Err(CosemError::ByteBufferError(
-                cosempdu::buffer::Error::NotEnoughSpace { needed: 8 },
-            ));
-        }
-        self.read_exact_timeout(&mut buf[..8]).await?;
-
-        // Parse the header to learn the APDU length.
-        let setting = Wrapper::get(&mut Reader::new(&buf[..8]))?;
-        let apdu_len = setting.apdu_len() as usize;
-        if apdu_len > buf.len() {
-            return Err(CosemError::ByteBufferError(
-                cosempdu::buffer::Error::NotEnoughSpace { needed: apdu_len },
-            ));
-        }
-
-        // APDU goes to the start of buf (overwriting the header).
-        self.read_exact_timeout(&mut buf[..apdu_len]).await?;
-        Ok(setting)
+    fn save(&mut self, offset: usize, buf: &[u8]) -> Result<(), server::Error> {
+        use std::io::{Seek, SeekFrom, Write};
+        self.file
+            .seek(SeekFrom::Start(offset as u64))
+            .map_err(|_| server::Error::Storage("seek"))?;
+        self.file
+            .write_all(buf)
+            .map_err(|_| server::Error::Storage("write"))
     }
 
-    async fn write(&mut self, data: &[u8]) -> Result<(), CosemError> {
-        self.stream
-            .write_all(data)
-            .await
-            .map_err(|_| CosemError::Message("tcp write failed"))
+    fn commit(&mut self) -> Result<(), server::Error> {
+        self.file
+            .sync_data()
+            .map_err(|_| server::Error::Storage("sync"))
     }
 }
 
-/// TCP acceptor over tokio (implements [`Listener`]).
-pub struct TcpListener {
-    inner: tokio::net::TcpListener,
-}
-
-impl Listener for TcpListener {
-    type Channel = TcpChannel;
-
-    async fn accept(&mut self) -> Result<TcpChannel, CosemError> {
-        let (stream, _) = self
-            .inner
-            .accept()
-            .await
-            .map_err(|_| CosemError::Message("tcp accept failed"))?;
-        Ok(TcpChannel::new(stream))
-    }
-}
+/// Static storage for the NVM backend: `LogicalDevice::set_nvm` takes a `&'static mut`,
+/// and the project is no-heap — `StaticCell` gives a `'static` place without
+/// `Box::leak`.
+static NVM_CELL: StaticCell<FileNvm> = StaticCell::new();
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let data_value = DATA_VALUE.init(Unsigned(1));
     unsafe {
-        // Default slots (LDN + server-system-title + LLS secrets) are initialized by the server.
+        // Default slots are initialized by the server (LDN + LLS secrets). The
+        // server system title is derived from MAN_ID + the last 5 octets of the
+        // LDN value.
         server::init_mutable_defaults(&mut *core::ptr::addr_of_mut!(MUT));
         MUT[5] = Some(data_value);
     }
 
-    let mut server: Server<MAX_SESSIONS> =
-        Server::<MAX_SESSIONS>::with_capacity(OBJECTS, ATTRS, CODECS, unsafe {
-            &mut *core::ptr::addr_of_mut!(MUT)
-        })
-        .with_methods(&METHODS);
-    server.set_wport(1);
-    let server = Arc::new(Mutex::new(server));
+    let mut server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
+        OBJECTS,
+        ATTRS,
+        CODECS,
+        unsafe { &mut *core::ptr::addr_of_mut!(MUT) },
+        SERVER_SAP,
+    )
+    .with_methods(&METHODS);
+    // Provision the global keys used by HLS GMAC and `key_transfer`.
+    server.set_security_keys(SecurityKeys {
+        kek: KEK,
+        guek: GUEK,
+        gbek: [0u8; 16],
+        gak: GAK,
+    });
+    // Seed the StoC PRNG (TODO: use a hardware CSPRNG on a real device).
+    let seed = std::env::var("HLS_SEED")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() ^ d.as_secs() as u32)
+                .unwrap_or(0x9E37_79B9)
+        });
+    server.set_entropy(seed);
+
+    // Persist the GUEK invocation counters (Blue Book 6.2.36). Order matters:
+    // provision keys first (this may reset the counters), then attach NVM and
+    // restore the counters. `NVM_PATH=none` disables persistence.
+    let nvm_path = std::env::var("NVM_PATH").unwrap_or_else(|_| "cosem-nvm.bin".to_string());
+    if nvm_path != "none" {
+        match FileNvm::open(&nvm_path) {
+            Ok(nvm) => {
+                let nvm: &'static mut dyn server::Nvm = NVM_CELL.init(nvm);
+                server.set_nvm(nvm, NVM_IC_OFFSET);
+                match server.load_invocation_counters() {
+                    Ok(()) => println!(
+                        "nvm: invocation counters at {nvm_path} (offset 0x{NVM_IC_OFFSET:X})"
+                    ),
+                    Err(e) => eprintln!("nvm: cannot load invocation counters: {e}"),
+                }
+            }
+            Err(e) => eprintln!("nvm: cannot open {nvm_path}: {e}"),
+        }
+    } else {
+        println!("nvm: disabled (NVM_PATH=none)");
+    }
+
+    let device = Arc::new(Mutex::new(PhysicalDevice {
+        logical_devices: [server],
+        pools: Pools::<3, 3, 3>::new(),
+    }));
 
     let read_timeout = Duration::from_secs(
         std::env::var("TCP_READ_TIMEOUT_SECS")
@@ -228,10 +312,39 @@ async fn main() -> Result<()> {
             .and_then(|v| v.parse().ok())
             .unwrap_or(READ_TIMEOUT_SECS),
     );
-    let mut listener = TcpListener {
-        inner: tokio::net::TcpListener::bind(BIND_ADDR).await?,
-    };
+    let mut listener = TcpListener::bind(BIND_ADDR).await?;
     println!("tcp-pc-server: listening on {BIND_ADDR}");
+    println!(
+        "buffers: RX_BUF = {} B (APDU {} B), TX_BUF = {} B (APDU {} B)",
+        server::RX_BUF,
+        server::RX_BUF - server::WPDU_HEADER_LEN,
+        server::TX_BUF,
+        server::TX_BUF - server::WPDU_HEADER_LEN,
+    );
+    {
+        // Loaded from NVM above (or 0 on a blank record): the GUEK invocation
+        // counters restored at startup.
+        let guard = device.lock().await;
+        let srv = &guard.logical_devices[0];
+        println!(
+            "IC: server (outgoing) = {}, client (received) = {}",
+            srv.server_invocation_counter(),
+            srv.client_invocation_counter(),
+        );
+    }
+    // The server system title is derived from MAN_ID + the last 5 octets of the
+    // LDN (the demo uses the default LDN, so those 5 octets are zero).
+    let server_sys_t = {
+        let mut t = [0u8; 8];
+        t[..3].copy_from_slice(&server::MAN_ID);
+        t
+    };
+    println!("HLS GMAC authentication parameters (mechanism 5, security suite 0, SC = 0x10):");
+    println!("  server Sys-T : {}", hex(&server_sys_t));
+    println!("  GUEK (EK)    : {}", hex(&GUEK));
+    println!("  GAK  (AK)    : {}", hex(&GAK));
+    println!("  KEK          : {}", hex(&KEK));
+    println!("  StoC RNG seed: 0x{seed:08X}");
 
     loop {
         let mut channel = listener
@@ -239,7 +352,7 @@ async fn main() -> Result<()> {
             .await
             .map_err(|e| anyhow!("accept: {e:?}"))?;
         channel.set_read_timeout(read_timeout);
-        let server = Arc::clone(&server);
+        let server = Arc::clone(&device);
         tokio::spawn(async move {
             if let Err(e) = handle_connection(server, channel).await {
                 eprintln!("connection failed: {e:#}");
@@ -250,47 +363,50 @@ async fn main() -> Result<()> {
 
 /// Serve one connection: a request loop (AARQ/AARE, GET/SET, RLRQ) until
 /// close/timeout.
-async fn handle_connection(
-    server: Arc<Mutex<Server<MAX_SESSIONS>>>,
-    mut channel: TcpChannel,
-) -> Result<()> {
-    // The session (with rx/tx buffers) belongs to this connection task.
-    let mut session = server.lock().await.on_connect(Media::Tcp)?;
+async fn handle_connection(device: SharedPhysicalDevice, mut channel: TcpChannel) -> Result<()> {
+    // The session (with rx/tx buffers) belongs to this connection task. It starts
+    // unbound: the dispatcher attaches it to a server on the first WPDU (B2).
+    let mut session: Session = Session::new(Media::Tcp, TransportRef::Unbound);
 
-    // xDLMS request loop (AARQ/AARE, GET/SET, RLRQ); exit on
-    // RLRQ (state = Disconnecting)/timeout/close/error.
+    // xDLMS request loop (AARQ/AARE, GET/SET, RLRQ/RLRE). It runs until the channel
+    // errors (peer closed or the read timeout fired). Releasing the last AA does not
+    // close the connection (Green Book 9.3.3 / 9.4.5.2: an RLRE leaves the supporting
+    // protocol layer connected), so another AA may follow on the same TCP connection;
+    // an idle connection is reaped by the read timeout.
     let result = loop {
-        if let Err(e) = request_session(&server, &mut session, &mut channel).await {
+        if let Err(e) = request_session(&device, &mut session, &mut channel).await {
             break Err(e);
-        }
-        if session.settings.state == SessionState::Disconnecting {
-            break Ok(());
         }
     };
 
-    // Always release the transport slot.
-    server.lock().await.on_disconnect(session.media());
+    // Always release the transport slot (and the global GUEK if this
+    // connection owned it), then unbind the session.
+    device.lock().await.dispatcher().close(&mut session);
     result
 }
 
 /// Handle one xDLMS request (AARQ/GET/SET/RLRQ): read into session.rx (without
 /// the mutex) → process (short mutex, no I/O) → write from session.tx (without
-/// the mutex). Association release is reflected in `session.settings.state`.
+/// the mutex).
 async fn request_session(
-    server: &Arc<Mutex<Server<MAX_SESSIONS>>>,
+    device: &SharedPhysicalDevice,
     session: &mut Session,
     channel: &mut TcpChannel,
 ) -> Result<()> {
-    let received = channel
+    let (received, apdu_len) = channel
         .read(session.rx_mut())
         .await
         .map_err(|e| anyhow!("read: {e:?}"))?;
-    session.set_rx_len(received.apdu_len() as usize);
+    session.set_rx_len(apdu_len);
 
+    // Route by `destination wPort`: the first WPDU also binds the session to its
+    // server; a frame for an unknown wPort is dropped before any server is locked
+    // (Green Book 7.3.3.5).
     let send = {
-        let mut srv = server.lock().await;
-        let (settings, transport_ref, rx, tx) = session.parts();
-        srv.process_request(settings, transport_ref, rx, tx, received)
+        let mut guard = device.lock().await;
+        guard
+            .dispatcher()
+            .bind_and_process(session, received)
             .map_err(|e| anyhow!("request: {e:?}"))?
     };
 
@@ -317,20 +433,41 @@ mod tests {
         ImplicitTagged, InvokeIdAndPriority,
     };
     use cosempdu::buffer::ByteBuffer;
+    use cosempdu::buffer::Reader;
+    use server::Wrapper;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
 
     static mut NO_MUT: [Option<&'static mut dyn Codec>; 0] = [];
-    static REG_SPEC: &[AttrSpec] = &[AttrSpec {
+    const REG_SPEC: &[AttrSpec] = &[AttrSpec {
         key: AttributeKey::new(REG_OBJ.obis, 2),
-        access: Access {
-            public: AttributeAccessMode::ReadOnly,
-            reader: AttributeAccessMode::NoAccess,
-            configurator: AttributeAccessMode::WriteOnly,
-        },
+        access: Access::new(
+            AttributeAccessMode::ReadOnly,
+            AttributeAccessMode::NoAccess,
+            AttributeAccessMode::WriteOnly,
+        ),
         kind: AttrKind::Static(&REG_VALUE),
     }];
-    static REG_ATTRS: [AttrDesc; 29] =
-        server::merge_attrs::<29>(server::OBJECTS, &APP_OBJECTS, server::ATTRS, REG_SPEC);
-    static REG_CODECS: [&dyn Codec; 9] = server::merge_codecs::<9>(server::ATTRS, REG_SPEC);
+    static REG_ATTRS: [AttrDesc; server::ATTRS.len() + REG_SPEC.len()] =
+        server::merge_attrs::<{ server::ATTRS.len() + REG_SPEC.len() }>(
+            server::OBJECTS,
+            &APP_OBJECTS,
+            server::ATTRS,
+            REG_SPEC,
+        );
+    static REG_CODECS: [&dyn Codec;
+        server::static_attr_count(server::ATTRS) + server::static_attr_count(REG_SPEC)] =
+        server::merge_codecs::<
+            { server::static_attr_count(server::ATTRS) + server::static_attr_count(REG_SPEC) },
+        >(server::ATTRS, REG_SPEC);
+
+    #[test]
+    fn tx_buf_value() {
+        #[cfg(feature = "tx-buf-120")]
+        assert_eq!(server::TX_BUF, 120);
+        #[cfg(not(feature = "tx-buf-120"))]
+        assert_eq!(server::TX_BUF, server::RX_BUF);
+    }
 
     /// Real AARQ WPDU from a DLMS client (LN without ciphering): version 1, src=16,
     /// dst=1 (server Wrapper port), APDU length 31. The InitiateRequest tail
@@ -342,8 +479,8 @@ mod tests {
     ];
 
     /// Build a WPDU with an AARQ (client association request) without
-    /// authentication, from `source_sap`.
-    fn make_aarq_wpdu_from(source_sap: u16) -> Vec<u8> {
+    /// authentication, from `source_sap` to `destination` wPort.
+    fn make_aarq_wpdu_to(source_sap: u16, destination: u16) -> Vec<u8> {
         let req = InitiateRequest::new(Conformance([0x00, 0x7E, 0x1F]), 1200);
         let mut ui = [0u8; 64];
         let n = req.put(&mut ByteBuffer::new(&mut ui)).unwrap();
@@ -353,14 +490,18 @@ mod tests {
         let mut aarq_bytes = [0u8; 256];
         let m = aarq.put(&mut ByteBuffer::new(&mut aarq_bytes)).unwrap();
 
-        // destination_port = server's Wrapper port (1).
-        let setting = Wrapper::new(source_sap, 1);
+        let setting = Wrapper::new(source_sap, destination);
         let mut wpdu = vec![0u8; 8 + m];
         let mut buf = ByteBuffer::new(&mut wpdu);
         setting
             .put(&mut buf, |b| b.write(&aarq_bytes[..m]))
             .unwrap();
         wpdu
+    }
+
+    /// Same AARQ addressed to the server's wPort (1).
+    fn make_aarq_wpdu_from(source_sap: u16) -> Vec<u8> {
+        make_aarq_wpdu_to(source_sap, 1)
     }
 
     /// Anonymous public association (client source_port = 0x10).
@@ -390,17 +531,20 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_handshake_end_to_end() {
-        let mut server: Server<MAX_SESSIONS> =
-            Server::<MAX_SESSIONS>::with_capacity(OBJECTS, &ATTRS, &CODECS, unsafe {
-                &mut *core::ptr::addr_of_mut!(NO_MUT)
-            });
-        server.set_wport(1);
-        let server = Arc::new(Mutex::new(server));
+        let server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
+            OBJECTS,
+            &ATTRS,
+            &CODECS,
+            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
+            SERVER_SAP,
+        );
+        let server = Arc::new(Mutex::new(PhysicalDevice {
+            logical_devices: [server],
+            pools: Pools::<3, 3, 3>::new(),
+        }));
 
-        let mut listener = TcpListener {
-            inner: tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        };
-        let addr = listener.inner.local_addr().unwrap();
+        let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let srv = Arc::clone(&server);
         tokio::spawn(async move {
             let channel = listener.accept().await.unwrap();
@@ -412,8 +556,8 @@ mod tests {
 
         let mut header = [0u8; 8];
         socket.read_exact(&mut header).await.unwrap();
-        let setting = Wrapper::get(&mut Reader::new(&header)).unwrap();
-        let mut apdu = vec![0u8; setting.apdu_len() as usize];
+        let (_, apdu_len) = Wrapper::get(&mut Reader::new(&header)).unwrap();
+        let mut apdu = vec![0u8; apdu_len as usize];
         socket.read_exact(&mut apdu).await.unwrap();
 
         let acse = ACSEApdu::get(&mut Reader::new(&apdu)).unwrap();
@@ -426,17 +570,20 @@ mod tests {
     /// Full cycle: AARQ → AARE, then Get-Request → Get-Response.
     #[tokio::test]
     async fn tcp_get_end_to_end() {
-        let mut server: Server<MAX_SESSIONS> =
-            Server::<MAX_SESSIONS>::with_capacity(OBJECTS, &REG_ATTRS, &REG_CODECS, unsafe {
-                &mut *core::ptr::addr_of_mut!(NO_MUT)
-            });
-        server.set_wport(1);
-        let server = Arc::new(Mutex::new(server));
+        let server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
+            OBJECTS,
+            &REG_ATTRS,
+            &REG_CODECS,
+            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
+            SERVER_SAP,
+        );
+        let server = Arc::new(Mutex::new(PhysicalDevice {
+            logical_devices: [server],
+            pools: Pools::<3, 3, 3>::new(),
+        }));
 
-        let mut listener = TcpListener {
-            inner: tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        };
-        let addr = listener.inner.local_addr().unwrap();
+        let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let srv = Arc::clone(&server);
         tokio::spawn(async move {
             let channel = listener.accept().await.unwrap();
@@ -450,8 +597,8 @@ mod tests {
         socket.write_all(&wpdu).await.unwrap();
         let mut header = [0u8; 8];
         socket.read_exact(&mut header).await.unwrap();
-        let setting = Wrapper::get(&mut Reader::new(&header)).unwrap();
-        let mut aare = vec![0u8; setting.apdu_len() as usize];
+        let (_, apdu_len) = Wrapper::get(&mut Reader::new(&header)).unwrap();
+        let mut aare = vec![0u8; apdu_len as usize];
         socket.read_exact(&mut aare).await.unwrap();
         let acse = ACSEApdu::get(&mut Reader::new(&aare)).unwrap();
         match acse {
@@ -464,8 +611,8 @@ mod tests {
         socket.write_all(&get_wpdu).await.unwrap();
         let mut header = [0u8; 8];
         socket.read_exact(&mut header).await.unwrap();
-        let setting = Wrapper::get(&mut Reader::new(&header)).unwrap();
-        let mut resp = vec![0u8; setting.apdu_len() as usize];
+        let (_, apdu_len) = Wrapper::get(&mut Reader::new(&header)).unwrap();
+        let mut resp = vec![0u8; apdu_len as usize];
         socket.read_exact(&mut resp).await.unwrap();
 
         let response = {
@@ -489,17 +636,20 @@ mod tests {
     /// the base association `0.0.40.0.0.255`.
     #[tokio::test]
     async fn tcp_get_logical_name_base_association() {
-        let mut server: Server<MAX_SESSIONS> =
-            Server::<MAX_SESSIONS>::with_capacity(OBJECTS, &REG_ATTRS, &REG_CODECS, unsafe {
-                &mut *core::ptr::addr_of_mut!(NO_MUT)
-            });
-        server.set_wport(1);
-        let server = Arc::new(Mutex::new(server));
+        let server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
+            OBJECTS,
+            &REG_ATTRS,
+            &REG_CODECS,
+            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
+            SERVER_SAP,
+        );
+        let server = Arc::new(Mutex::new(PhysicalDevice {
+            logical_devices: [server],
+            pools: Pools::<3, 3, 3>::new(),
+        }));
 
-        let mut listener = TcpListener {
-            inner: tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        };
-        let addr = listener.inner.local_addr().unwrap();
+        let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let srv = Arc::clone(&server);
         tokio::spawn(async move {
             let channel = listener.accept().await.unwrap();
@@ -512,8 +662,8 @@ mod tests {
         socket.write_all(&make_aarq_wpdu()).await.unwrap();
         let mut header = [0u8; 8];
         socket.read_exact(&mut header).await.unwrap();
-        let setting = Wrapper::get(&mut Reader::new(&header)).unwrap();
-        let mut aare = vec![0u8; setting.apdu_len() as usize];
+        let (_, apdu_len) = Wrapper::get(&mut Reader::new(&header)).unwrap();
+        let mut aare = vec![0u8; apdu_len as usize];
         socket.read_exact(&mut aare).await.unwrap();
 
         // GET attr 1 of 0.0.40.0.0.255
@@ -538,8 +688,8 @@ mod tests {
         let resp = tokio::time::timeout(Duration::from_secs(3), async {
             let mut header = [0u8; 8];
             socket.read_exact(&mut header).await.unwrap();
-            let setting = Wrapper::get(&mut Reader::new(&header)).unwrap();
-            let mut resp = vec![0u8; setting.apdu_len() as usize];
+            let (_, apdu_len) = Wrapper::get(&mut Reader::new(&header)).unwrap();
+            let mut resp = vec![0u8; apdu_len as usize];
             socket.read_exact(&mut resp).await.unwrap();
             resp
         })
@@ -561,21 +711,87 @@ mod tests {
         }
     }
 
+    /// Green Book 9.3.3 / 9.4.5.2: an RLRE does not disconnect the supporting
+    /// protocol layer — the same TCP connection can establish another AA afterwards.
+    #[tokio::test]
+    async fn tcp_release_keeps_connection_open() {
+        let server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
+            OBJECTS,
+            &ATTRS,
+            &CODECS,
+            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
+            SERVER_SAP,
+        );
+        let server = Arc::new(Mutex::new(PhysicalDevice {
+            logical_devices: [server],
+            pools: Pools::<3, 3, 3>::new(),
+        }));
+
+        let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = Arc::clone(&server);
+        tokio::spawn(async move {
+            let channel = listener.accept().await.unwrap();
+            handle_connection(srv, channel).await.unwrap();
+        });
+
+        /// Send one WPDU and read one WPDU back (returns the APDU).
+        async fn exchange(socket: &mut TcpStream, wpdu: &[u8]) -> Vec<u8> {
+            socket.write_all(wpdu).await.unwrap();
+            let mut header = [0u8; 8];
+            socket.read_exact(&mut header).await.unwrap();
+            let (_, apdu_len) = Wrapper::get(&mut Reader::new(&header)).unwrap();
+            let mut apdu = vec![0u8; apdu_len as usize];
+            socket.read_exact(&mut apdu).await.unwrap();
+            apdu
+        }
+
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+
+        // 1) AARQ → AARE (accepted).
+        let aare = exchange(&mut socket, &make_aarq_wpdu()).await;
+        match ACSEApdu::get(&mut Reader::new(&aare)).unwrap() {
+            ACSEApdu::Aare(a) => assert_eq!(a.result, AssociationResult::Accepted),
+            other => panic!("expected AARE, got {other:?}"),
+        }
+
+        // 2) RLRQ → RLRE. RLRQ = [APPLICATION 2] with empty content: `62 00`.
+        let mut rlrq_wpdu = [0u8; 8 + 2];
+        {
+            let mut b = ByteBuffer::new(&mut rlrq_wpdu);
+            Wrapper::new(0x10, 1)
+                .put(&mut b, |b| b.write(&[0x62, 0x00]))
+                .unwrap();
+        }
+        let rlre = exchange(&mut socket, &rlrq_wpdu).await;
+        assert_eq!(rlre[0], 0x63, "expected RLRE (A-Release response)");
+
+        // 3) A new AARQ on the SAME connection → AARE accepted: still up.
+        let aare = exchange(&mut socket, &make_aarq_wpdu()).await;
+        match ACSEApdu::get(&mut Reader::new(&aare)).unwrap() {
+            ACSEApdu::Aare(a) => assert_eq!(a.result, AssociationResult::Accepted),
+            other => panic!("expected AARE after re-association, got {other:?}"),
+        }
+    }
+
     /// A reader association (SAP 0x20) without an authentication mechanism is
     /// rejected: the reader requires LLS (`authentication_mechanism_name`, attr 6).
     #[tokio::test]
     async fn tcp_rejects_reader_aarq_without_mechanism() {
-        let mut server: Server<MAX_SESSIONS> =
-            Server::<MAX_SESSIONS>::with_capacity(OBJECTS, &ATTRS, &CODECS, unsafe {
-                &mut *core::ptr::addr_of_mut!(NO_MUT)
-            });
-        server.set_wport(1);
-        let server = Arc::new(Mutex::new(server));
+        let server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
+            OBJECTS,
+            &ATTRS,
+            &CODECS,
+            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
+            SERVER_SAP,
+        );
+        let server = Arc::new(Mutex::new(PhysicalDevice {
+            logical_devices: [server],
+            pools: Pools::<3, 3, 3>::new(),
+        }));
 
-        let mut listener = TcpListener {
-            inner: tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        };
-        let addr = listener.inner.local_addr().unwrap();
+        let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let srv = Arc::clone(&server);
         tokio::spawn(async move {
             let channel = listener.accept().await.unwrap();
@@ -587,8 +803,8 @@ mod tests {
 
         let mut header = [0u8; 8];
         socket.read_exact(&mut header).await.unwrap();
-        let setting = Wrapper::get(&mut Reader::new(&header)).unwrap();
-        let mut apdu = vec![0u8; setting.apdu_len() as usize];
+        let (_, apdu_len) = Wrapper::get(&mut Reader::new(&header)).unwrap();
+        let mut apdu = vec![0u8; apdu_len as usize];
         socket.read_exact(&mut apdu).await.unwrap();
 
         match ACSEApdu::get(&mut Reader::new(&apdu)).unwrap() {
@@ -612,8 +828,8 @@ mod tests {
 
         let mut header = [0u8; 8];
         socket.read_exact(&mut header).await.unwrap();
-        let setting = Wrapper::get(&mut Reader::new(&header)).unwrap();
-        let mut apdu = vec![0u8; setting.apdu_len() as usize];
+        let (_, apdu_len) = Wrapper::get(&mut Reader::new(&header)).unwrap();
+        let mut apdu = vec![0u8; apdu_len as usize];
         socket.read_exact(&mut apdu).await.unwrap();
 
         let acse = ACSEApdu::get(&mut Reader::new(&apdu)).unwrap();
@@ -626,17 +842,20 @@ mod tests {
     /// Two clients associate with the server concurrently (2 of MAX_SESSIONS sessions).
     #[tokio::test]
     async fn two_concurrent_clients() {
-        let mut server: Server<MAX_SESSIONS> =
-            Server::<MAX_SESSIONS>::with_capacity(OBJECTS, &ATTRS, &CODECS, unsafe {
-                &mut *core::ptr::addr_of_mut!(NO_MUT)
-            });
-        server.set_wport(1);
-        let server = Arc::new(Mutex::new(server));
+        let server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
+            OBJECTS,
+            &ATTRS,
+            &CODECS,
+            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
+            SERVER_SAP,
+        );
+        let server = Arc::new(Mutex::new(PhysicalDevice {
+            logical_devices: [server],
+            pools: Pools::<3, 3, 3>::new(),
+        }));
 
-        let mut listener = TcpListener {
-            inner: tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        };
-        let addr = listener.inner.local_addr().unwrap();
+        let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
 
         // accept loop for 2 connections.
         let srv = Arc::clone(&server);
@@ -650,5 +869,84 @@ mod tests {
 
         // Two clients send AARQ concurrently and wait for AARE.
         tokio::join!(run_client(addr), run_client(addr));
+    }
+
+    /// Wrapper sublayer (Green Book 7.3.3.5): a WPDU addressed to another wPort
+    /// is discarded — no response, and the connection stays usable.
+    #[tokio::test]
+    async fn tcp_discards_foreign_wport() {
+        let server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
+            OBJECTS,
+            &ATTRS,
+            &CODECS,
+            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
+            SERVER_SAP,
+        );
+        let server = Arc::new(Mutex::new(PhysicalDevice {
+            logical_devices: [server],
+            pools: Pools::<3, 3, 3>::new(),
+        }));
+
+        let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = Arc::clone(&server);
+        tokio::spawn(async move {
+            let channel = listener.accept().await.unwrap();
+            handle_connection(srv, channel).await.unwrap();
+        });
+
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+
+        // Addressed to wPort 2 (bound to no AE here): discarded silently.
+        socket.write_all(&make_aarq_wpdu_to(0x10, 2)).await.unwrap();
+
+        // The association then proceeds normally: AARQ (wPort 1) → AARE.
+        socket.write_all(&make_aarq_wpdu()).await.unwrap();
+        let mut header = [0u8; 8];
+        socket.read_exact(&mut header).await.unwrap();
+        let (_, apdu_len) = Wrapper::get(&mut Reader::new(&header)).unwrap();
+        let mut aare = vec![0u8; apdu_len as usize];
+        socket.read_exact(&mut aare).await.unwrap();
+        match ACSEApdu::get(&mut Reader::new(&aare)).unwrap() {
+            ACSEApdu::Aare(a) => assert_eq!(a.result, AssociationResult::Accepted),
+            other => panic!("expected AARE, got {other:?}"),
+        }
+    }
+
+    /// A WPDU with an unknown wrapper version cannot be interpreted (the layout,
+    /// including the length field, is not known), so the connection is closed
+    /// instead of being resynchronised.
+    #[tokio::test]
+    async fn tcp_closes_on_unsupported_wrapper_version() {
+        let server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
+            OBJECTS,
+            &ATTRS,
+            &CODECS,
+            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
+            SERVER_SAP,
+        );
+        let server = Arc::new(Mutex::new(PhysicalDevice {
+            logical_devices: [server],
+            pools: Pools::<3, 3, 3>::new(),
+        }));
+
+        let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = Arc::clone(&server);
+        let serving = tokio::spawn(async move {
+            let channel = listener.accept().await.unwrap();
+            handle_connection(srv, channel).await
+        });
+
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        let mut wpdu = make_aarq_wpdu();
+        wpdu[0..2].copy_from_slice(&2u16.to_be_bytes()); // version = 2
+        socket.write_all(&wpdu).await.unwrap();
+
+        // No response: the server closes the connection, the client sees EOF.
+        let mut header = [0u8; 8];
+        assert!(socket.read_exact(&mut header).await.is_err());
+        // …and the server side ends with a transport error (unsupported version).
+        assert!(serving.await.unwrap().is_err());
     }
 }

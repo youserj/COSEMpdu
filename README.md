@@ -106,6 +106,7 @@ assert_eq!(decoded, ACSEApdu::Aarq(aarq));
 | [Byte Buffer](doc/buffer.md) | `cosempdu::buffer` |
 | [Streaming Decoder](doc/stream.md) | `cosempdu::stream` |
 | [DLMS/COSEM Server](doc/server.md) | `server` |
+| [TCP channel](doc/tcp-channel.md) | `tcp-channel` |
 
 ## Workspace crates
 
@@ -114,6 +115,8 @@ assert_eq!(decoded, ACSEApdu::Aarq(aarq));
 | `bytebuffer` | Heap-free byte read/write buffers |
 | `cosempdu` | ASN.1/X.680, BER, A-XDR, COSEM APDU/ACSE |
 | `server` | Minimal DLMS/COSEM server (per-attribute typed registry) |
+| `tcp-channel` | OS (std + tokio) TCP transport for the `server` crate — see [TCP channel](doc/tcp-channel.md) |
+| `ex_ph_device` | Example physical device with three logical devices sharing a static catalog (see [DLMS/COSEM Server](doc/server.md)) |
 | `dlms1` | COSEM Interface Classes and OBIS (DLMS UA 1000-1 Ed. 14) — see [DLMS1](doc/DLMS1.md) |
 
 ## Code conventions

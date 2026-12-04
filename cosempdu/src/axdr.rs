@@ -3,11 +3,17 @@
 //! Mirrors `src/COSEMpdu/axdr.py`. A-XDR omits the BER tag/length overhead for
 //! types whose shape is already known from the schema; only variable-length
 //! aggregates carry a length prefix (encoded as a variable-length integer).
+//!
+//! Clause references point to the transcription in `doc/IEC61334-6-2000/`
+//! (see `doc/REFERENCES.md`): §6.1.2 integer length (`03-01-integer.md`),
+//! §6.4 BIT STRING (`03-04-bit-string.md`), §6.5 BYTE STRING
+//! (`03-05-byte-string.md`), §6.11 VisibleString (`03-11-visiblestring.md`).
 
 use crate::error::{Error, Result};
 use bytebuffer::{ByteBuffer, Reader};
 
-/// Decode a variable-length integer (IEC 61334-6 §6.1.2).
+/// Decode a variable-length integer (IEC 61334-6:2000 §6.1.2 —
+/// doc/IEC61334-6-2000/03-01-integer.md).
 ///
 /// Short form (0-127) occupies a single octet; long form uses a length octet
 /// (bit 8 set, bits 7-1 = number of value octets) followed by big-endian bytes.
@@ -23,7 +29,8 @@ pub fn get_length(buf: &mut Reader<'_>) -> Result<usize> {
     Ok(buf.get_uint(num_bytes)? as usize)
 }
 
-/// Encode a variable-length integer (IEC 61334-6 §6.1.2).
+/// Encode a variable-length integer (IEC 61334-6:2000 §6.1.2 —
+/// doc/IEC61334-6-2000/03-01-integer.md).
 pub fn put_length(buf: &mut ByteBuffer<'_>, value: usize) -> Result<usize> {
     if value <= 0x7F {
         return Ok(buf.put_u8(value as u8)?);
@@ -36,22 +43,25 @@ pub fn put_length(buf: &mut ByteBuffer<'_>, value: usize) -> Result<usize> {
     Ok(written)
 }
 
-/// Decode a length-prefixed OCTET STRING (IEC 61334-6 §6.3), borrowing the
-/// bytes directly from the input buffer (zero-copy).
+/// Decode a length-prefixed OCTET STRING (IEC 61334-6:2000 §6.5 "BYTE STRING" —
+/// doc/IEC61334-6-2000/03-05-byte-string.md), borrowing the bytes directly from
+/// the input buffer (zero-copy).
 pub fn get_octet_string<'a>(buf: &mut Reader<'a>) -> Result<&'a [u8]> {
     let length = get_length(buf)?;
     Ok(buf.read(length)?)
 }
 
-/// Encode a length-prefixed OCTET STRING (IEC 61334-6 §6.3).
+/// Encode a length-prefixed OCTET STRING (IEC 61334-6:2000 §6.5 "BYTE STRING" —
+/// doc/IEC61334-6-2000/03-05-byte-string.md).
 pub fn put_octet_string(buf: &mut ByteBuffer<'_>, value: &[u8]) -> Result<usize> {
     let mut written = put_length(buf, value.len())?;
     written += buf.write(value)?;
     Ok(written)
 }
 
-/// Decode a length-prefixed visible/UTF-8 string, borrowing it from the input
-/// buffer (zero-copy).
+/// Decode a length-prefixed visible/UTF-8 string (IEC 61334-6:2000 §6.11
+/// "VisibleString" — doc/IEC61334-6-2000/03-11-visiblestring.md), borrowing it
+/// from the input buffer (zero-copy).
 pub fn get_string<'a>(buf: &mut Reader<'a>) -> Result<&'a str> {
     let bytes = get_octet_string(buf)?;
     core::str::from_utf8(bytes).map_err(|e| Error::InvalidUtf8 {
@@ -59,14 +69,16 @@ pub fn get_string<'a>(buf: &mut Reader<'a>) -> Result<&'a str> {
     })
 }
 
-/// Encode a length-prefixed string (ASCII/UTF-8 bytes).
+/// Encode a length-prefixed string (IEC 61334-6:2000 §6.11 —
+/// doc/IEC61334-6-2000/03-11-visiblestring.md).
 pub fn put_string(buf: &mut ByteBuffer<'_>, value: &str) -> Result<usize> {
     put_octet_string(buf, value.as_bytes())
 }
 
 /// Decode a variable-length BIT STRING, returning the packed octets and the
-/// number of significant bits (IEC 61334-6 §6.4). The returned bytes are
-/// borrowed from the input buffer (zero-copy).
+/// number of significant bits (IEC 61334-6:2000 §6.4 —
+/// doc/IEC61334-6-2000/03-04-bit-string.md). The returned bytes are borrowed
+/// from the input buffer (zero-copy).
 pub fn get_bit_string<'a>(buf: &mut Reader<'a>) -> Result<(&'a [u8], usize)> {
     let num_bits = get_length(buf)?;
     let num_octets = (num_bits + 7) / 8;
@@ -75,7 +87,8 @@ pub fn get_bit_string<'a>(buf: &mut Reader<'a>) -> Result<(&'a [u8], usize)> {
 }
 
 /// Encode a variable-length BIT STRING from packed octets plus the number of
-/// significant bits.
+/// significant bits (IEC 61334-6:2000 §6.4 —
+/// doc/IEC61334-6-2000/03-04-bit-string.md).
 pub fn put_bit_string(buf: &mut ByteBuffer<'_>, bytes: &[u8], bit_len: usize) -> Result<usize> {
     let mut written = put_length(buf, bit_len)?;
     let num_octets = (bit_len + 7) / 8;

@@ -11,6 +11,9 @@
 //!   the [`InterfaceClass`] trait and concrete class implementations.
 //!
 //! The crate is `no_std`-compatible (uses only `core`), mirroring `cosempdu`.
+//!
+//! The A-XDR encoding rules used by the underlying codec are transcribed in
+//! `doc/IEC61334-6-2000/` (index: `doc/REFERENCES.md`).
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
