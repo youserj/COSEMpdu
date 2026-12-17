@@ -1,0 +1,38 @@
+[package]
+name = "ex_ph_device"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "A physical device with three logical devices sharing a static COSEM catalog (no heap)"
+
+[dependencies]
+cosempdu = { path = "../cosempdu", default-features = false }
+dlms1 = { path = "../DLMS1", default-features = false }
+server = { path = "../server", default-features = false }
+
+[dev-dependencies]
+anyhow = "1"
+tcp-channel = { path = "../tcp-channel" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time"] }
+
+[[example]]
+name = "tcp-server"
+required-features = ["std", "tcp"]
+
+[[example]]
+name = "tcp-client"
+required-features = ["std", "tcp"]
+
+[features]
+default = ["std", "block_transfer_with_get_or_read"]
+std = ["cosempdu/std", "dlms1/std", "server/std"]
+optical = ["server/optical"]
+tcp = ["server/tcp"]
+ble = ["server/ble"]
+aes128 = ["server/aes128"]
+aes256 = ["server/aes256"]
+ecdsa_p256 = ["server/ecdsa_p256"]
+ecdsa_p384 = ["server/ecdsa_p384"]
+association_ln_v2 = ["server/association_ln_v2"]
+hls-gmac = ["server/hls-gmac"]
+block_transfer_with_get_or_read = ["server/block_transfer_with_get_or_read"]

@@ -55,7 +55,7 @@ pub const TX_BUF: usize = DEFAULT_MAX_PDU as usize;
 /// Fallback xDLMS APDU size for a context created without a transport
 /// ([`Settings::with_sap`], tests). It sizes the fallback [`RX_BUF`]/[`TX_BUF`]
 /// when no medium is compiled in.
-pub const DEFAULT_MAX_PDU: u16 = 1024;
+pub const DEFAULT_MAX_PDU: u16 = 2048;
 
 /// Transport overhead assumed by a context created without a transport
 /// ([`Settings::with_sap`]): the session buffers include the header, so the
@@ -69,11 +69,67 @@ const DEFAULT_PDU_OVERHEAD: u8 = 0;
 
 /// DLMS/COSEM association states (per AA: one connection may carry several).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum AssociationState {
-    Idle,
-    Associating,
-    Associated,
-    Disconnecting,
+    Idle = 0,
+    Associating = 1,
+    Associated = 2,
+    Disconnecting = 3,
+}
+
+/// Packed association state and authentication flag (one byte).
+///
+/// Bits 0..1 hold the [`AssociationState`]; bit 2 is the "authenticated" flag
+/// (sender-acse-requirements bit 0). Keeping both in one byte shrinks [`Settings`]
+/// and keeps the AA state machine atomic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct State(u8);
+
+impl State {
+    /// The "authenticated" flag (sender-acse-requirements bit 0).
+    const AUTHENTICATED: u8 = 0x04;
+    /// Bits holding the [`AssociationState`].
+    const STATE_MASK: u8 = 0x03;
+
+    /// Idle, unauthenticated.
+    pub const fn new() -> Self {
+        Self(0)
+    }
+
+    /// The association state.
+    pub const fn assoc(self) -> AssociationState {
+        match self.0 & Self::STATE_MASK {
+            0 => AssociationState::Idle,
+            1 => AssociationState::Associating,
+            2 => AssociationState::Associated,
+            _ => AssociationState::Disconnecting,
+        }
+    }
+
+    /// Replace the association state (the authenticated flag is preserved).
+    pub fn set_assoc(&mut self, state: AssociationState) {
+        self.0 = (self.0 & !Self::STATE_MASK) | (state as u8);
+    }
+
+    /// Whether the client chose authentication (sender-acse-requirements bit 0).
+    pub const fn authenticated(self) -> bool {
+        self.0 & Self::AUTHENTICATED != 0
+    }
+
+    /// Set/clear the authenticated flag.
+    pub fn set_authenticated(&mut self, authenticated: bool) {
+        if authenticated {
+            self.0 |= Self::AUTHENTICATED;
+        } else {
+            self.0 &= !Self::AUTHENTICATED;
+        }
+    }
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// State of an in-progress `get-response-with-datablock` transfer.
@@ -132,6 +188,20 @@ impl DedicatedKey {
             DedicatedKey::Aes128(k) => Some(*k),
             _ => None,
         }
+    }
+
+    /// Securely wipe the key material in place.
+    pub(crate) fn wipe(&mut self) {
+        #[cfg(feature = "aes128")]
+        if let DedicatedKey::Aes128(k) = self {
+            crate::wipe::secure_wipe(&mut k[..]);
+        }
+        #[cfg(feature = "aes256")]
+        if let DedicatedKey::Aes256(k) = self {
+            crate::wipe::secure_wipe(&mut k[..]);
+        }
+        #[cfg(not(any(feature = "aes128", feature = "aes256")))]
+        let _ = self;
     }
 }
 
@@ -214,7 +284,7 @@ impl CallingAeQualifier {
 /// (the three Association LN instances: public / reader / configurator).
 ///
 /// This is only the **default** for [`Session`]'s `A` parameter. Under RAM pressure
-/// instantiate a `Session<1>`/`Session<2>` (or call `LogicalDevice::on_connect::<A>`): each
+/// instantiate a `Session<1>`/`Session<2>` (or call `ConnectionManager::on_connect::<A>`): each
 /// unused slot costs a full `Settings` (the bulky dedicated-key and block-transfer
 /// state lives in server-side pools, not in `Settings`).
 #[cfg(any(feature = "optical", feature = "tcp", feature = "ble"))]
@@ -287,8 +357,6 @@ pub struct Settings {
     pub assoc_idx: u8,
     /// Client client_SAP (0x10 public / 0x20 reader / 0x30 configurator). TODO: make without this field, only assoc_idx
     pub client_sap: u8,
-    /// Authentication chosen by the client (sender-acse-requirements, bit 0).
-    pub authenticated: bool,
     /// Negotiated application-context-name (result of AARQ/AARE).
     pub app_context: ApplicationContextName,
     /// Client system-title (calling-AP-title from AARQ); `None` if not provided.
@@ -313,8 +381,8 @@ pub struct Settings {
     /// handshake, or [`NO_SLOT`] when none. HLS state is per connection; the
     /// pool is device-wide.
     pub hls_slot: u8,
-    /// Association state.
-    pub state: AssociationState,
+    /// Association state (packed with the authenticated flag, see [`State`]).
+    pub state: State,
 }
 
 impl Settings {
@@ -329,7 +397,6 @@ impl Settings {
             conformance: Conformance([0; 3]),
             assoc_idx: u8::MAX,
             client_sap,
-            authenticated: false,
             app_context: ApplicationContextName::LogicalNameNoCiphering,
             system_title_c: None,
             dedicated_slot: NO_SLOT,
@@ -337,7 +404,7 @@ impl Settings {
             pdu_overhead: DEFAULT_PDU_OVERHEAD,
             block_slot: NO_SLOT,
             hls_slot: NO_SLOT,
-            state: AssociationState::Idle,
+            state: State::new(),
         }
     }
 
@@ -412,7 +479,7 @@ pub struct Session<const A: usize = ASSOC_SLOTS> {
     /// Transmit buffer.
     pub tx: ArrayBuffer<TX_BUF>,
     /// Transport channel settings/state of the current connection
-    /// ([`TransportRef::Unbound`] until [`crate::LogicalDevice::attach`]).
+    /// ([`TransportRef::Unbound`] until [`crate::ConnectionManager::attach`]).
     pub transport_ref: TransportRef,
     /// `server_SAP` of the server this session is attached to, or
     /// [`NO_SERVER_SAP`] while unbound. Used by a dispatcher to find the server
@@ -435,7 +502,7 @@ impl<const A: usize> Session<A> {
         }
     }
 
-    /// Whether the session is attached to a server (see [`crate::LogicalDevice::attach`]).
+    /// Whether the session is attached to a server (see [`crate::ConnectionManager::attach`]).
     pub fn is_bound(&self) -> bool {
         self.server_sap != NO_SERVER_SAP
     }
@@ -539,7 +606,85 @@ impl<const A: usize> Session<A> {
     }
 
     /// Reset the rx buffer (after processing a frame).
+    ///
+    /// With the `wipe-rx` feature the received bytes — including the plaintext of
+    /// a decrypted ciphering APDU and plaintext LLS secrets — are securely
+    /// zeroed before the cursor is reset.
     pub fn clear_rx(&mut self) {
+        #[cfg(feature = "wipe-rx")]
+        {
+            let len = self.rx.pos();
+            crate::wipe::secure_wipe(&mut self.rx.as_bytes_mut()[..len]);
+        }
         self.rx.clear();
+    }
+}
+
+/// Safety net for error paths: wipe whatever is still uncleared when the session
+/// is dropped (a normal frame is already wiped by [`Session::clear_rx`]).
+#[cfg(all(
+    feature = "wipe-rx",
+    any(feature = "optical", feature = "tcp", feature = "ble")
+))]
+impl<const A: usize> Drop for Session<A> {
+    fn drop(&mut self) {
+        let len = self.rx.pos();
+        crate::wipe::secure_wipe(&mut self.rx.as_bytes_mut()[..len]);
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::{AssociationState, State};
+
+    #[test]
+    fn state_packs_assoc_and_authenticated() {
+        let mut s = State::new();
+        assert_eq!(s.assoc(), AssociationState::Idle);
+        assert!(!s.authenticated());
+
+        s.set_authenticated(true);
+        s.set_assoc(AssociationState::Associated);
+        assert_eq!(s.assoc(), AssociationState::Associated);
+        assert!(s.authenticated());
+
+        // Changing the association state preserves the authenticated flag.
+        s.set_assoc(AssociationState::Disconnecting);
+        assert!(s.authenticated());
+
+        // Clearing authentication preserves the association state.
+        s.set_authenticated(false);
+        assert_eq!(s.assoc(), AssociationState::Disconnecting);
+        assert!(!s.authenticated());
+
+        assert_eq!(core::mem::size_of::<State>(), 1);
+    }
+}
+
+#[cfg(all(test, feature = "aes128"))]
+mod key_wipe_tests {
+    use super::DedicatedKey;
+
+    #[test]
+    fn dedicated_key_wipe_zeroes_key() {
+        let mut key = DedicatedKey::Aes128([9; 16]);
+        key.wipe();
+        assert_eq!(key.as_aes128(), Some([0; 16]));
+    }
+}
+
+#[cfg(all(test, feature = "wipe-rx", feature = "tcp"))]
+mod wipe_tests {
+    use super::{Media, Session, TransportRef};
+
+    #[test]
+    fn clear_rx_wipes_received_bytes() {
+        let mut session = Session::<1>::new(Media::Tcp, TransportRef::Unbound);
+        session.rx_mut()[..4].copy_from_slice(&[1, 2, 3, 4]);
+        session.set_rx_len(4);
+        session.clear_rx();
+
+        assert_eq!(session.rx_len(), 0);
+        assert_eq!(&session.rx_mut()[..4], &[0, 0, 0, 0]);
     }
 }

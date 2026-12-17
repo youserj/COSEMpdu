@@ -42,6 +42,7 @@ fn main() -> Result<(), server::Error> {
         OBJECTS,
         &ROM_ATTRS,
         &[],
+        &[],
         unsafe { &mut *core::ptr::addr_of_mut!(MUT) },
         SERVER_SAP,
     );

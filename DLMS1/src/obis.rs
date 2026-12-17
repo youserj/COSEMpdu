@@ -112,6 +112,10 @@ impl ObisCode {
     pub const CLOCK: ObisCode = ObisCode::new(0, 0, 1, 0, 0, 255);
     /// The current (LN) association: `0.0.40.0.0.255`.
     pub const ASSOCIATION_LN: ObisCode = ObisCode::new(0, 0, 40, 0, 0, 255);
+    /// SAP assignment of the current physical device: `0.0.41.0.0.255`.
+    pub const SAP_ASSIGNMENT: ObisCode = ObisCode::new(0, 0, 41, 0, 0, 255);
+    /// Push setup of the Management Logical Device: `0.0.25.9.0.255`.
+    pub const PUSH_SETUP: ObisCode = ObisCode::new(0, 0, 25, 9, 0, 255);
     /// Total active energy import (+A): `1.0.1.8.0.255`.
     pub const ACTIVE_ENERGY_IMPORT_TOTAL: ObisCode = ObisCode::new(1, 0, 1, 8, 0, 255);
     /// Total active energy export (−A): `1.0.2.8.0.255`.

@@ -1,0 +1,20 @@
+[package]
+name = "tcp-channel"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "tokio-based DLMS/COSEM Wrapper transport over TCP for OS (std) applications"
+
+[dependencies]
+cosempdu = { path = "../cosempdu" }
+server = { path = "../server", features = ["tcp"] }
+
+tokio = { version = "1", features = ["net", "io-util", "time"] }
+
+[features]
+# Server-initiated reverse connection: `TcpConnectionManager` implements
+# `server::ConnectionManager` using the `Push setup` destination.
+connection-manager = ["server/connection-manager"]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }

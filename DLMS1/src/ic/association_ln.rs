@@ -751,6 +751,11 @@ pub struct AssociationLn {
     /// ([`AssociationLn::new`], used to build attribute/method keys), because
     /// keys and access rights do not depend on the instance addressing.
     client_sap: Option<u8>,
+    /// The application context configured for this association (attr 4). For an
+    /// established AA the reported value is the negotiated one; this stored value
+    /// is the pre-existing/referenced context (and what a non-active association
+    /// reports).
+    application_context: ApplicationContextName,
 }
 
 impl AssociationLn {
@@ -759,15 +764,31 @@ impl AssociationLn {
         AssociationLn {
             obis,
             client_sap: None,
+            application_context: ApplicationContextName::LogicalNameNoCiphering,
         }
     }
 
     /// Association LN instance: OBIS + the `client_SAP` it is addressed by. Its
     /// `associated_partners_id` (attr 3) is `{ client_SAP, server_SAP }`.
     pub const fn with_client_sap(obis: ObisCode, client_sap: u8) -> Self {
+        Self::with_client_sap_context(
+            obis,
+            client_sap,
+            ApplicationContextName::LogicalNameNoCiphering,
+        )
+    }
+
+    /// Association LN instance with an explicit configured application context
+    /// (attr 4), e.g. `LogicalNameCiphering` for a ciphering association.
+    pub const fn with_client_sap_context(
+        obis: ObisCode,
+        client_sap: u8,
+        application_context: ApplicationContextName,
+    ) -> Self {
         AssociationLn {
             obis,
             client_sap: Some(client_sap),
+            application_context,
         }
     }
 
@@ -775,6 +796,11 @@ impl AssociationLn {
     /// `None` for a bare class reference.
     pub const fn client_sap(&self) -> Option<u8> {
         self.client_sap
+    }
+
+    /// The configured application context (attr 4) of this association.
+    pub const fn application_context(&self) -> ApplicationContextName {
+        self.application_context
     }
 
     /// Key of the `object_list` attribute.

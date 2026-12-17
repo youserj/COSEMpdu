@@ -252,6 +252,11 @@ impl SecuritySetup {
     pub const fn key_transfer(&self) -> MethodKey {
         MethodKey::new(self.obis, METHOD_KEY_TRANSFER)
     }
+
+    /// Key of the `security_activate` method (method 1).
+    pub const fn security_activate(&self) -> MethodKey {
+        MethodKey::new(self.obis, METHOD_SECURITY_ACTIVATE)
+    }
 }
 
 impl InterfaceClass for SecuritySetup {

@@ -40,14 +40,27 @@ use std::time::Duration;
 use tcp_channel::{TcpChannel, TcpListener};
 use tokio::sync::Mutex;
 
+// PC storage backend, chosen at compile time:
+// - `pc-fast` (default): in-RAM image, no wear/erase — fastest (FRAM-like);
+// - `pc-nor`: W25Q16JL-style NOR emulator (4 KiB sectors, program/erase, wear).
+#[cfg(all(feature = "pc-fast", feature = "pc-nor"))]
+compile_error!("enable only one of `pc-fast` / `pc-nor`");
+
+#[cfg(not(feature = "pc-nor"))]
+mod pc_fast;
+#[cfg(feature = "pc-nor")]
+mod pc_nor;
+
+#[cfg(not(feature = "pc-nor"))]
+use pc_fast::FastNvm as FileNvm;
+#[cfg(feature = "pc-nor")]
+use pc_nor::NorNvm as FileNvm;
+
 /// Idle read timeout for a connection.
 ///
-/// Must be safely longer than the client's keep-alive interval: closing the
-/// socket on idle makes the next keep-alive/GET race with the timeout and the
-/// client sees a timeout instead of a response (a 2-minute keep-alive with a
-/// 2-minute server timeout reproduces this). Override with
-/// `TCP_READ_TIMEOUT_SECS`.
-const READ_TIMEOUT_SECS: u64 = 300;
+/// Must be longer than the client's keep-alive interval. The gateway default
+/// keep-alive is 900 s; the server reaps an idle connection after this period.
+const READ_TIMEOUT_SECS: u64 = 900;
 
 /// Listen address/port (standard DLMS/COSEM-over-TCP port 4059).
 const BIND_ADDR: &str = "127.0.0.1:4059";
@@ -127,7 +140,7 @@ const APP_ATTRS: &[AttrSpec] = &[
         access: Access::new(
             AttributeAccessMode::ReadOnly,
             AttributeAccessMode::NoAccess,
-            AttributeAccessMode::WriteOnly,
+            AttributeAccessMode::ReadAndWrite,
         ),
         kind: AttrKind::Persistent(5),
     },
@@ -185,61 +198,34 @@ static METHODS: [server::MethodDesc; server::METHOD_COUNT] =
 
 static mut MUT: [Option<&'static mut dyn Codec>; 6] = [None, None, None, None, None, None];
 
-/// NVM offset of the GUEK invocation-counter record (`NVM_IC_LEN` bytes).
+/// NVM offset of the GUEK invocation-counter records (`NVM_IC_LEN` bytes each)
+/// in the **hot** backend (`NVM_IC_PATH`).
 const NVM_IC_OFFSET: usize = 0x1000;
+/// NVM offset of the Security-setup key records (`NVM_KEY_LEN` bytes each) in
+/// the **cold** backend (`NVM_KEYS_PATH`); both are separate files.
+const NVM_KEY_OFFSET: usize = 0x1000;
+/// NVM offset and fixed record size of the `Persistent` attribute records in
+/// the attribute backend (`NVM_ATTR_PATH`). `72` matches the ring backend's
+/// largest record and fits the demo's small values.
+const NVM_ATTR_OFFSET: usize = 0x1000;
+const NVM_ATTR_SLOT_LEN: usize = 72;
 
-/// Minimal file-backed NVM for the demo: a fixed-size sparse file, read/written
-/// at absolute offsets. A short/blank file reads as `0xFF` (uninitialised record).
-struct FileNvm {
-    file: std::fs::File,
-}
-
-impl FileNvm {
-    fn open(path: &str) -> std::io::Result<Self> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        Ok(Self { file })
-    }
-}
-
-impl server::Nvm for FileNvm {
-    fn load(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), server::Error> {
-        use std::io::{Read, Seek, SeekFrom};
-        self.file
-            .seek(SeekFrom::Start(offset as u64))
-            .map_err(|_| server::Error::Storage("seek"))?;
-        if self.file.read_exact(buf).is_err() {
-            // Short/blank file: report an uninitialised record.
-            buf.fill(0xFF);
-        }
-        Ok(())
-    }
-
-    fn save(&mut self, offset: usize, buf: &[u8]) -> Result<(), server::Error> {
-        use std::io::{Seek, SeekFrom, Write};
-        self.file
-            .seek(SeekFrom::Start(offset as u64))
-            .map_err(|_| server::Error::Storage("seek"))?;
-        self.file
-            .write_all(buf)
-            .map_err(|_| server::Error::Storage("write"))
-    }
-
-    fn commit(&mut self) -> Result<(), server::Error> {
-        self.file
-            .sync_data()
-            .map_err(|_| server::Error::Storage("sync"))
-    }
-}
-
-/// Static storage for the NVM backend: `LogicalDevice::set_nvm` takes a `&'static mut`,
+/// Static storage for the NVM backends: the attach methods take `&'static mut`,
 /// and the project is no-heap — `StaticCell` gives a `'static` place without
-/// `Box::leak`.
-static NVM_CELL: StaticCell<FileNvm> = StaticCell::new();
+/// `Box::leak`. Counters (hot), keys (cold) and attributes use separate
+/// cells/backends.
+static NVM_IC_CELL: StaticCell<FileNvm> = StaticCell::new();
+static NVM_KEYS_CELL: StaticCell<FileNvm> = StaticCell::new();
+static NVM_ATTRS_CELL: StaticCell<FileNvm> = StaticCell::new();
+
+/// OS entropy for the HLS `StoC` (Green Book 9.2.3.5).
+///
+/// `false` if the OS source is unavailable: the server then refuses HLS
+/// associations instead of issuing predictable challenges. On an embedded
+/// device, pass the hardware TRNG function instead (same signature).
+fn os_rng(out: &mut [u8]) -> bool {
+    getrandom::getrandom(out).is_ok()
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -255,11 +241,11 @@ async fn main() -> Result<()> {
     let mut server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
         OBJECTS,
         ATTRS,
+        &METHODS,
         CODECS,
         unsafe { &mut *core::ptr::addr_of_mut!(MUT) },
         SERVER_SAP,
-    )
-    .with_methods(&METHODS);
+    );
     // Provision the global keys used by HLS GMAC and `key_transfer`.
     server.set_security_keys(SecurityKeys {
         kek: KEK,
@@ -267,43 +253,66 @@ async fn main() -> Result<()> {
         gbek: [0u8; 16],
         gak: GAK,
     });
-    // Seed the StoC PRNG (TODO: use a hardware CSPRNG on a real device).
-    let seed = std::env::var("HLS_SEED")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or_else(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos() ^ d.as_secs() as u32)
-                .unwrap_or(0x9E37_79B9)
-        });
-    server.set_entropy(seed);
-
-    // Persist the GUEK invocation counters (Blue Book 6.2.36). Order matters:
-    // provision keys first (this may reset the counters), then attach NVM and
-    // restore the counters. `NVM_PATH=none` disables persistence.
-    let nvm_path = std::env::var("NVM_PATH").unwrap_or_else(|_| "cosem-nvm.bin".to_string());
-    if nvm_path != "none" {
-        match FileNvm::open(&nvm_path) {
-            Ok(nvm) => {
-                let nvm: &'static mut dyn server::Nvm = NVM_CELL.init(nvm);
-                server.set_nvm(nvm, NVM_IC_OFFSET);
+    // Persist the Security keys and GUEK invocation counters (Blue Book 6.2.36)
+    // in two independent NVM regions: the counters are rewritten on every
+    // protected APDU (hot), the keys only on `key_transfer` (cold). Order: RAM
+    // defaults above → attach NVM → restore keys → restore counters.
+    // `NVM_PATH=none` disables persistence.
+    let nvm_disabled = std::env::var("NVM_PATH").map_or(false, |v| v == "none");
+    if !nvm_disabled {
+        let ic_path = std::env::var("NVM_IC_PATH").unwrap_or_else(|_| "cosem-ic.bin".to_string());
+        let key_path =
+            std::env::var("NVM_KEYS_PATH").unwrap_or_else(|_| "cosem-keys.bin".to_string());
+        let attr_path =
+            std::env::var("NVM_ATTR_PATH").unwrap_or_else(|_| "cosem-attrs.bin".to_string());
+        match (
+            FileNvm::open(&ic_path),
+            FileNvm::open(&key_path),
+            FileNvm::open(&attr_path),
+        ) {
+            (Ok(ic), Ok(keys), Ok(attrs)) => {
+                let ic: &'static mut dyn server::Nvm = NVM_IC_CELL.init(ic);
+                let keys: &'static mut dyn server::Nvm = NVM_KEYS_CELL.init(keys);
+                let attrs: &'static mut dyn server::Nvm = NVM_ATTRS_CELL.init(attrs);
+                server.set_nvm_ic(ic, NVM_IC_OFFSET);
+                server.set_nvm_keys(keys, NVM_KEY_OFFSET);
+                server.set_nvm_persistent(attrs, NVM_ATTR_OFFSET, NVM_ATTR_SLOT_LEN);
+                match server.load_security_keys() {
+                    Ok(()) => {
+                        println!("nvm: security keys at {key_path} (offset 0x{NVM_KEY_OFFSET:X})")
+                    }
+                    Err(e) => eprintln!("nvm: cannot load security keys: {e}"),
+                }
                 match server.load_invocation_counters() {
                     Ok(()) => println!(
-                        "nvm: invocation counters at {nvm_path} (offset 0x{NVM_IC_OFFSET:X})"
+                        "nvm: invocation counters at {ic_path} (offset 0x{NVM_IC_OFFSET:X})"
                     ),
                     Err(e) => eprintln!("nvm: cannot load invocation counters: {e}"),
                 }
+                let mut scratch = [0u8; NVM_ATTR_SLOT_LEN];
+                match server.load_persistent(&mut scratch) {
+                    Ok(()) => println!(
+                        "nvm: persistent attributes at {attr_path} (offset 0x{NVM_ATTR_OFFSET:X})"
+                    ),
+                    Err(e) => eprintln!("nvm: cannot load persistent attributes: {e}"),
+                }
             }
-            Err(e) => eprintln!("nvm: cannot open {nvm_path}: {e}"),
+            (Err(e), _, _) => eprintln!("nvm: cannot open {ic_path}: {e}"),
+            (_, Err(e), _) => eprintln!("nvm: cannot open {key_path}: {e}"),
+            (_, _, Err(e)) => eprintln!("nvm: cannot open {attr_path}: {e}"),
         }
     } else {
         println!("nvm: disabled (NVM_PATH=none)");
     }
 
+    let mut pools = Pools::<3, 3, 3>::new();
+    // Cryptographically strong `StoC` from the OS (Green Book 9.2.3.5). On a
+    // real device pass the hardware TRNG function instead (`fn(&mut [u8]) -> bool`).
+    pools.set_rng(os_rng);
     let device = Arc::new(Mutex::new(PhysicalDevice {
         logical_devices: [server],
-        pools: Pools::<3, 3, 3>::new(),
+        pools,
+        connection_manager: server::ConnectionManager::new(),
     }));
 
     let read_timeout = Duration::from_secs(
@@ -320,6 +329,14 @@ async fn main() -> Result<()> {
         server::RX_BUF - server::WPDU_HEADER_LEN,
         server::TX_BUF,
         server::TX_BUF - server::WPDU_HEADER_LEN,
+    );
+    println!(
+        "nvm backend: {}",
+        if cfg!(feature = "pc-nor") {
+            "NOR flash emulator (W25Q16JL: 4 KiB sectors, program/erase, wear)"
+        } else {
+            "fast PC store (in-RAM image, no erase/wear)"
+        }
     );
     {
         // Loaded from NVM above (or 0 on a blank record): the GUEK invocation
@@ -344,29 +361,147 @@ async fn main() -> Result<()> {
     println!("  GUEK (EK)    : {}", hex(&GUEK));
     println!("  GAK  (AK)    : {}", hex(&GAK));
     println!("  KEK          : {}", hex(&KEK));
-    println!("  StoC RNG seed: 0x{seed:08X}");
+    println!("  StoC RNG     : OS entropy (getrandom)");
 
-    loop {
-        let mut channel = listener
-            .accept()
-            .await
-            .map_err(|e| anyhow!("accept: {e:?}"))?;
-        channel.set_read_timeout(read_timeout);
-        let server = Arc::clone(&device);
+    // Persistence policy: `NVM_FLUSH=request` (default) commits before each
+    // response; `NVM_FLUSH=batch` defers (every `NVM_FLUSH_EVERY` requests and
+    // a background `NVM_FLUSH_MS` timer).
+    let flush = match std::env::var("NVM_FLUSH").as_deref() {
+        Ok("batch") => FlushConfig {
+            mode: FlushMode::Batch,
+            every: std::env::var("NVM_FLUSH_EVERY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(64),
+        },
+        _ => FlushConfig::default(),
+    };
+    if flush.mode == FlushMode::Batch {
+        let ms = std::env::var("NVM_FLUSH_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1000u64);
+        println!(
+            "nvm flush: batched (every {} requests, background {ms} ms)",
+            flush.every
+        );
+        let dev = Arc::clone(&device);
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(server, channel).await {
-                eprintln!("connection failed: {e:#}");
+            let mut ticker = tokio::time::interval(Duration::from_millis(ms));
+            loop {
+                ticker.tick().await;
+                let mut guard = dev.lock().await;
+                flush_all(&mut guard);
             }
         });
+    } else {
+        println!("nvm flush: per request (durable before the response)");
+    }
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("shutdown: flushing invocation counters and persistent attributes");
+                let mut guard = device.lock().await;
+                for logical_device in &mut guard.logical_devices {
+                    logical_device.persist_invocation_counters();
+                }
+                flush_all(&mut guard);
+                break;
+            }
+            accepted = listener.accept() => {
+                let mut channel = accepted.map_err(|e| anyhow!("accept: {e:?}"))?;
+                channel.set_read_timeout(read_timeout);
+                let server = Arc::clone(&device);
+                tokio::spawn(async move {
+                    if let Err(e) = handle_connection_with(server, channel, flush).await {
+                        eprintln!("connection failed: {e:#}");
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Serve one connection with the default persistence policy (per request).
+#[cfg_attr(not(test), allow(dead_code))]
+async fn handle_connection(device: SharedPhysicalDevice, channel: TcpChannel) -> Result<()> {
+    handle_connection_with(device, channel, FlushConfig::default()).await
+}
+
+/// How the demo persists `Persistent` attributes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlushMode {
+    /// Flush after every request: the response is sent only after a durable
+    /// commit; a failed commit turns the response into `temporary-failure`.
+    Request,
+    /// Batch: flush every `every` requests (0 = only by the background timer).
+    Batch,
+}
+
+#[derive(Clone, Copy)]
+struct FlushConfig {
+    mode: FlushMode,
+    every: usize,
+}
+
+impl Default for FlushConfig {
+    fn default() -> Self {
+        Self {
+            mode: FlushMode::Request,
+            every: 0,
+        }
     }
 }
 
-/// Serve one connection: a request loop (AARQ/AARE, GET/SET, RLRQ) until
-/// close/timeout.
-async fn handle_connection(device: SharedPhysicalDevice, mut channel: TcpChannel) -> Result<()> {
+/// Flush every logical device's `Persistent` attributes into one scratch.
+/// Returns `true` if any backend reported a storage error (the dirty bits are
+/// kept for the next attempt).
+fn flush_all(device: &mut PhysicalDevice) -> bool {
+    let mut scratch = [0u8; NVM_ATTR_SLOT_LEN];
+    let mut failed = false;
+    for logical_device in &mut device.logical_devices {
+        if let Err(e) = logical_device.flush_persistent(&mut scratch) {
+            eprintln!("nvm: cannot flush persistent attributes: {e}");
+            failed = true;
+        }
+    }
+    failed
+}
+
+/// Rewrite a `Set-Response-Normal` / `Action-Response-Normal` success into
+/// `temporary-failure` when the durable commit failed, so the client does not
+/// treat an unpersisted change as applied. Both frames share the layout
+/// `tag | choice(=1) | invoke-id | result`.
+fn patch_storage_failure(session: &mut Session) {
+    const SET_RESPONSE: u8 = 0xC5;
+    const ACTION_RESPONSE: u8 = 0xC7;
+    const TEMPORARY_FAILURE: u8 = 2;
+
+    let len = session.tx_len();
+    let base = server::WPDU_HEADER_LEN;
+    if len < base + 4 {
+        return;
+    }
+    let mut buf = session.tx_buffer();
+    let bytes = buf.as_bytes_mut();
+    let tag = bytes[base];
+    if (tag == SET_RESPONSE || tag == ACTION_RESPONSE) && bytes[base + 1] == 1 {
+        bytes[base + 3] = TEMPORARY_FAILURE;
+    }
+}
+
+/// Same as [`handle_connection`], with an explicit persistence policy.
+async fn handle_connection_with(
+    device: SharedPhysicalDevice,
+    mut channel: TcpChannel,
+    flush: FlushConfig,
+) -> Result<()> {
     // The session (with rx/tx buffers) belongs to this connection task. It starts
     // unbound: the dispatcher attaches it to a server on the first WPDU (B2).
     let mut session: Session = Session::new(Media::Tcp, TransportRef::Unbound);
+    let mut since_flush = 0usize;
 
     // xDLMS request loop (AARQ/AARE, GET/SET, RLRQ/RLRE). It runs until the channel
     // errors (peer closed or the read timeout fired). Releasing the last AA does not
@@ -374,14 +509,19 @@ async fn handle_connection(device: SharedPhysicalDevice, mut channel: TcpChannel
     // protocol layer connected), so another AA may follow on the same TCP connection;
     // an idle connection is reaped by the read timeout.
     let result = loop {
-        if let Err(e) = request_session(&device, &mut session, &mut channel).await {
+        if let Err(e) =
+            request_session(&device, &mut session, &mut channel, flush, &mut since_flush).await
+        {
             break Err(e);
         }
     };
 
     // Always release the transport slot (and the global GUEK if this
-    // connection owned it), then unbind the session.
-    device.lock().await.dispatcher().close(&mut session);
+    // connection owned it), then unbind the session and flush any deferred
+    // changes (in batch mode the timer may not have fired yet).
+    let mut guard = device.lock().await;
+    guard.dispatcher().close(&mut session);
+    flush_all(&mut guard);
     result
 }
 
@@ -392,6 +532,8 @@ async fn request_session(
     device: &SharedPhysicalDevice,
     session: &mut Session,
     channel: &mut TcpChannel,
+    flush: FlushConfig,
+    since_flush: &mut usize,
 ) -> Result<()> {
     let (received, apdu_len) = channel
         .read(session.rx_mut())
@@ -402,13 +544,33 @@ async fn request_session(
     // Route by `destination wPort`: the first WPDU also binds the session to its
     // server; a frame for an unknown wPort is dropped before any server is locked
     // (Green Book 7.3.3.5).
-    let send = {
+    let mut storage_failed = false;
+    let result = {
         let mut guard = device.lock().await;
-        guard
-            .dispatcher()
-            .bind_and_process(session, received)
-            .map_err(|e| anyhow!("request: {e:?}"))?
+        let outcome = guard.dispatcher().bind_and_process(session, received);
+        // Persist `Persistent` attributes changed by this request (only dirty
+        // slots are rewritten, all in one `commit`). In request mode the commit
+        // happens before the response; in batch mode it is deferred.
+        match flush.mode {
+            FlushMode::Request => storage_failed = flush_all(&mut guard),
+            FlushMode::Batch => {
+                *since_flush += 1;
+                if flush.every != 0 && *since_flush >= flush.every {
+                    storage_failed = flush_all(&mut guard);
+                    *since_flush = 0;
+                }
+            }
+        }
+        outcome
     };
+    // Wipe the request plaintext before writing the response (a write error or a
+    // request error must not leave decrypted data behind).
+    session.clear_rx();
+    // Request mode: a failed durable commit must not be reported as success.
+    if storage_failed && flush.mode == FlushMode::Request {
+        patch_storage_failure(session);
+    }
+    let send = result.map_err(|e| anyhow!("request: {e:?}"))?;
 
     if send {
         channel
@@ -416,7 +578,6 @@ async fn request_session(
             .await
             .map_err(|e| anyhow!("write: {e:?}"))?;
     }
-    session.clear_rx();
     Ok(())
 }
 
@@ -437,6 +598,27 @@ mod tests {
     use server::Wrapper;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+
+    #[test]
+    fn storage_failure_patches_set_and_action_responses() {
+        for tag in [0xC5u8, 0xC7u8] {
+            let mut session: Session = Session::new(Media::Tcp, TransportRef::Unbound);
+            let n = {
+                let mut b = session.tx_buffer();
+                for _ in 0..server::WPDU_HEADER_LEN {
+                    b.put_u8(0).unwrap();
+                }
+                b.put_u8(tag).unwrap();
+                b.put_u8(1).unwrap();
+                b.put_u8(0x41).unwrap();
+                b.put_u8(0).unwrap();
+                b.pos()
+            };
+            session.set_tx_len(n);
+            patch_storage_failure(&mut session);
+            assert_eq!(session.tx()[server::WPDU_HEADER_LEN + 3], 2);
+        }
+    }
 
     static mut NO_MUT: [Option<&'static mut dyn Codec>; 0] = [];
     const REG_SPEC: &[AttrSpec] = &[AttrSpec {
@@ -534,6 +716,7 @@ mod tests {
         let server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
             OBJECTS,
             &ATTRS,
+            &[],
             &CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -541,6 +724,7 @@ mod tests {
         let server = Arc::new(Mutex::new(PhysicalDevice {
             logical_devices: [server],
             pools: Pools::<3, 3, 3>::new(),
+            connection_manager: server::ConnectionManager::new(),
         }));
 
         let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -573,6 +757,7 @@ mod tests {
         let server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
             OBJECTS,
             &REG_ATTRS,
+            &[],
             &REG_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -580,6 +765,7 @@ mod tests {
         let server = Arc::new(Mutex::new(PhysicalDevice {
             logical_devices: [server],
             pools: Pools::<3, 3, 3>::new(),
+            connection_manager: server::ConnectionManager::new(),
         }));
 
         let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -639,6 +825,7 @@ mod tests {
         let server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
             OBJECTS,
             &REG_ATTRS,
+            &[],
             &REG_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -646,6 +833,7 @@ mod tests {
         let server = Arc::new(Mutex::new(PhysicalDevice {
             logical_devices: [server],
             pools: Pools::<3, 3, 3>::new(),
+            connection_manager: server::ConnectionManager::new(),
         }));
 
         let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -718,6 +906,7 @@ mod tests {
         let server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
             OBJECTS,
             &ATTRS,
+            &[],
             &CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -725,6 +914,7 @@ mod tests {
         let server = Arc::new(Mutex::new(PhysicalDevice {
             logical_devices: [server],
             pools: Pools::<3, 3, 3>::new(),
+            connection_manager: server::ConnectionManager::new(),
         }));
 
         let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -781,6 +971,7 @@ mod tests {
         let server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
             OBJECTS,
             &ATTRS,
+            &[],
             &CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -788,6 +979,7 @@ mod tests {
         let server = Arc::new(Mutex::new(PhysicalDevice {
             logical_devices: [server],
             pools: Pools::<3, 3, 3>::new(),
+            connection_manager: server::ConnectionManager::new(),
         }));
 
         let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -845,6 +1037,7 @@ mod tests {
         let server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
             OBJECTS,
             &ATTRS,
+            &[],
             &CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -852,6 +1045,7 @@ mod tests {
         let server = Arc::new(Mutex::new(PhysicalDevice {
             logical_devices: [server],
             pools: Pools::<3, 3, 3>::new(),
+            connection_manager: server::ConnectionManager::new(),
         }));
 
         let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -878,6 +1072,7 @@ mod tests {
         let server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
             OBJECTS,
             &ATTRS,
+            &[],
             &CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -885,6 +1080,7 @@ mod tests {
         let server = Arc::new(Mutex::new(PhysicalDevice {
             logical_devices: [server],
             pools: Pools::<3, 3, 3>::new(),
+            connection_manager: server::ConnectionManager::new(),
         }));
 
         let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -921,6 +1117,7 @@ mod tests {
         let server: LogicalDevice<MAX_SESSIONS> = LogicalDevice::<MAX_SESSIONS>::with_capacity(
             OBJECTS,
             &ATTRS,
+            &[],
             &CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -928,6 +1125,7 @@ mod tests {
         let server = Arc::new(Mutex::new(PhysicalDevice {
             logical_devices: [server],
             pools: Pools::<3, 3, 3>::new(),
+            connection_manager: server::ConnectionManager::new(),
         }));
 
         let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

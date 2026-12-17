@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["cosempdu", "bytebuffer", "server", "DLMS1", "tcp-pc-server", "ex_ph_device", "tcp-channel"]
+members = ["cosempdu", "bytebuffer", "server", "DLMS1", "tcp-pc-server", "ex_ph_device", "tcp-channel", "m2m-gateway"]
 
 [workspace.package]
 version = "0.1.0"

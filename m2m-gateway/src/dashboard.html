@@ -1,0 +1,822 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>m2m-gateway — meters</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 14px/1.4 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: Canvas;
+    color: CanvasText;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 16px;
+    padding: 12px 16px;
+    border-bottom: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+    position: sticky;
+    top: 0;
+    background: Canvas;
+    z-index: 1;
+  }
+  h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  .controls { display: flex; align-items: center; gap: 12px; margin-left: auto; }
+  button {
+    font: inherit;
+    padding: 4px 12px;
+    border-radius: 6px;
+    border: 1px solid color-mix(in srgb, CanvasText 35%, transparent);
+    background: ButtonFace;
+    color: ButtonText;
+    cursor: pointer;
+  }
+  button:hover { border-color: color-mix(in srgb, CanvasText 60%, transparent); }
+  button:disabled { opacity: .45; cursor: default; }
+  #status { font-variant-numeric: tabular-nums; opacity: .75; }
+  #status.online { color: #1a7f37; opacity: 1; }
+  #status.offline { color: #cf222e; opacity: 1; }
+  main { padding: 16px; overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; min-width: 820px; }
+  th, td {
+    text-align: left;
+    padding: 6px 10px;
+    border-bottom: 1px solid color-mix(in srgb, CanvasText 12%, transparent);
+    white-space: nowrap;
+  }
+  th { font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; opacity: .7; }
+  th[data-key] { cursor: pointer; user-select: none; }
+  th[data-key]:hover { opacity: 1; }
+  th.sorted-asc::after { content: " ▲"; }
+  th.sorted-desc::after { content: " ▼"; }
+  .filters th { padding-top: 0; opacity: 1; }
+  .filters input, .filters select {
+    width: 100%;
+    min-width: 70px;
+    font: inherit;
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid color-mix(in srgb, CanvasText 35%, transparent);
+    background: Canvas;
+    color: CanvasText;
+  }
+  td.num { font-variant-numeric: tabular-nums; text-align: right; }
+  tr.on td:first-child { color: #1a7f37; font-weight: 600; }
+  tr.off td:first-child { color: #cf222e; }
+  tbody tr:hover { background: color-mix(in srgb, CanvasText 5%, transparent); }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .summary { opacity: .75; }
+  .tabs { display: flex; gap: 4px; }
+  .tabs button {
+    font: inherit;
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: inherit;
+    opacity: .7;
+    cursor: pointer;
+  }
+  .tabs button:hover { opacity: 1; }
+  .tabs button.active {
+    opacity: 1;
+    border-color: color-mix(in srgb, CanvasText 35%, transparent);
+    background: color-mix(in srgb, CanvasText 8%, transparent);
+  }
+  .subtabs { margin-bottom: 12px; }
+  section[hidden] { display: none; }
+  .pager { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+  #page-info { opacity: .75; font-variant-numeric: tabular-nums; }
+  .settings { width: auto; min-width: 0; }
+  .settings th, .settings td {
+    text-align: left;
+    padding: 8px 12px 8px 0;
+    border-bottom: 1px solid color-mix(in srgb, CanvasText 12%, transparent);
+  }
+  .settings th {
+    text-transform: none;
+    letter-spacing: 0;
+    font-size: 14px;
+    opacity: 1;
+    width: 240px;
+  }
+  .settings input[type="number"],
+  .settings input[type="text"] {
+    width: 200px;
+    font: inherit;
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px solid color-mix(in srgb, CanvasText 35%, transparent);
+    background: Canvas;
+    color: CanvasText;
+  }
+  .settings select {
+    font: inherit;
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px solid color-mix(in srgb, CanvasText 35%, transparent);
+    background: Canvas;
+    color: CanvasText;
+  }
+  .hint { opacity: .7; margin: 8px 0 0; max-width: 760px; }
+  #config-status { margin-left: 8px; }
+  #config-status.ok { color: #1a7f37; }
+  #config-status.error { color: #cf222e; }
+  #web-status { margin-left: 8px; }
+  #web-status.ok { color: #1a7f37; }
+  #web-status.error { color: #cf222e; }
+  #action-status { margin-left: auto; opacity: .75; }
+  #action-status.ok { color: #1a7f37; opacity: 1; }
+  #action-status.error { color: #cf222e; opacity: 1; }
+  td.actions button { padding: 2px 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>m2m-gateway</h1>
+  <span class="summary"><span id="count">0</span> meter(s)</span>
+  <nav class="tabs">
+    <button class="tab active" data-tab="meters" type="button">Meters</button>
+    <button class="tab" data-tab="settings" type="button">Settings</button>
+  </nav>
+  <div class="controls">
+    <span id="status">connecting…</span>
+    <button id="refresh" type="button">Refresh</button>
+  </div>
+</header>
+<main>
+  <section id="tab-meters">
+    <table>
+      <thead>
+        <tr>
+          <th data-key="state">State</th>
+          <th data-key="ldn">LDN</th>
+          <th data-key="virtual_wport">Virtual wPort</th>
+          <th data-key="ip">Current IP</th>
+          <th data-key="traffic">RX / TX (bytes)</th>
+          <th data-key="connects_24h">Connects 24h</th>
+          <th>Actions<</th>/th>
+        </tr>
+        <tr class="filters">
+          <th>
+            <select id="filter-state">
+              <option value="all">All</option>
+              <option value="connected">Connected</option>
+              <option value="disconnected">Disconnected</option>
+            </select>
+          </th>
+          <th><input id="filter-ldn" type="text" placeholder="LDN hex / ASCII" autocomplete="off"></th>
+          <th><input id="filter-wport" type="text" placeholder="wPort hex" autocomplete="off"></th>
+          <th><input id="filter-ip" type="text" placeholder="IP" autocomplete="off"></th>
+          <th><input id="filter-rx" type="number" min="0" step="1" placeholder="RX ≥" autocomplete="off"></th>
+          <th></th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <div class="pager">
+      <button id="prev-page" type="button">Prev</button>
+      <span id="page-info">0 of 0</span>
+      <button id="next-page" type="button">Next</button>
+      <span id="action-status"></span>
+    </div>
+  </section>
+  <section id="tab-settings" hidden>
+    <nav class="tabs subtabs">
+      <button class="subtab active" data-subtab="web" type="button">Web</button>
+      <button class="subtab" data-subtab="gateway" type="button">Gateway</button>
+    </nav>
+
+    <section id="settings-web">
+      <table class="settings">
+        <tbody>
+          <tr>
+            <th>Refresh interval (seconds)</th>
+            <td><input type="number" id="refresh-interval" min="1" max="3600" step="1" value="5" inputmode="numeric"></td>
+          </tr>
+          <tr>
+            <th>Rows per page</th>
+            <td>
+              <select id="page-size">
+                <option value="10">10</option>
+                <option value="15">15</option>
+                <option value="20" selected>20</option>
+                <option value="30">30</option>
+                <option value="40">40</option>
+              </select>
+            </td>
+          </tr>
+          <tr>
+            <th>Auto refresh</th>
+            <td><label><input type="checkbox" id="web-auto" checked> enabled</label></td>
+          </tr>
+          <tr>
+            <th></th>
+            <td>
+              <button id="reset-web" type="button">Reset web settings</button>
+              <span id="web-status"></span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="hint">
+        Stored in this browser and applied immediately. Rows per page is sent as the WebSocket limit.
+      </p>
+    </section>
+
+    <section id="settings-gateway" hidden>
+      <table class="settings">
+        <tbody>
+          <tr>
+            <th>Config file</th>
+            <td><code id="config-path">—</code></td>
+          </tr>
+          <tr>
+            <th>Meter listen IP</th>
+            <td><input type="text" id="setting-meter-listen-ip" autocomplete="off"></td>
+          </tr>
+          <tr>
+            <th>HES listen IP</th>
+            <td><input type="text" id="setting-hes-listen-ip" autocomplete="off"></td>
+          </tr>
+          <tr>
+            <th>Meter port</th>
+            <td><input type="number" id="setting-meter-port" min="1" max="65535"></td>
+          </tr>
+          <tr>
+            <th>HES port</th>
+            <td><input type="number" id="setting-hes-port" min="1" max="65535"></td>
+          </tr>
+          <tr>
+            <th>Dashboard IP</th>
+            <td><input type="text" id="setting-dashboard-ip" autocomplete="off"></td>
+          </tr>
+          <tr>
+            <th>Dashboard port</th>
+            <td><input type="number" id="setting-dashboard-port" min="1" max="65535"></td>
+          </tr>
+          <tr>
+            <th></th>
+            <td>
+              <button id="save-config" type="button" disabled>Save gateway settings</button>
+              <span id="config-status"></span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="hint" id="config-hint">
+        Port changes are written to the configuration file and applied after a gateway restart.
+        Environment variables still override the file on startup.
+      </p>
+    </section>
+  </section>
+</main>
+<script>
+(function () {
+  "use strict";
+
+  var STORAGE_INTERVAL = "m2m-refresh-secs";
+  var STORAGE_PAGE_SIZE = "m2m-page-size";
+  var STORAGE_AUTO = "m2m-auto-refresh";
+
+  var protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  // When the page is opened as a local file, location.host is empty. Fall back
+  // to the default gateway address so the dashboard still works.
+  var host = location.host || "localhost:10001";
+  var url = protocol + "//" + host + "/ws";
+
+  var statusEl = document.getElementById("status");
+  var countEl = document.getElementById("count");
+  var tbody = document.getElementById("rows");
+  var pageInfo = document.getElementById("page-info");
+  var prevPage = document.getElementById("prev-page");
+  var nextPage = document.getElementById("next-page");
+  var webAutoCheckbox = document.getElementById("web-auto");
+  var intervalInput = document.getElementById("refresh-interval");
+  var pageSizeSelect = document.getElementById("page-size");
+  var configStatus = document.getElementById("config-status");
+  var configHint = document.getElementById("config-hint");
+  var webStatus = document.getElementById("web-status");
+  var actionStatus = document.getElementById("action-status");
+  var saveConfig = document.getElementById("save-config");
+
+  var socket = null;
+  var timer = null;
+  var lastMeters = [];
+  var total = 0;
+  var offset = 0;
+  var pageSize = loadPageSize();
+  var sortKey = "ldn";
+  var sortDirection = 1;
+  var filters = { state: "all", ldn: "", wport: "", ip: "", rx: "" };
+  var refreshIntervalSecs = loadRefreshInterval();
+  var autoRefresh = loadAutoRefresh();
+
+  function loadRefreshInterval() {
+    try {
+      var stored = Number(localStorage.getItem(STORAGE_INTERVAL));
+      if (Number.isFinite(stored) && stored >= 1 && stored <= 3600) {
+        return Math.round(stored);
+      }
+    } catch (error) {
+      // localStorage may be unavailable (e.g. strict privacy mode).
+    }
+    return 5;
+  }
+
+  function saveRefreshInterval(seconds) {
+    try {
+      localStorage.setItem(STORAGE_INTERVAL, String(seconds));
+    } catch (error) {
+      // The setting still applies for the current page.
+    }
+  }
+
+  function loadPageSize() {
+    var allowed = [10, 15, 20, 30, 40];
+    try {
+      var stored = Number(localStorage.getItem(STORAGE_PAGE_SIZE));
+      if (allowed.indexOf(stored) >= 0) {
+        return stored;
+      }
+    } catch (error) {
+      // Ignore unavailable storage.
+    }
+    return 20;
+  }
+
+  function savePageSize(size) {
+    try {
+      localStorage.setItem(STORAGE_PAGE_SIZE, String(size));
+    } catch (error) {
+      // The setting still applies for the current page.
+    }
+  }
+
+  function loadAutoRefresh() {
+    try {
+      var stored = localStorage.getItem(STORAGE_AUTO);
+      if (stored === "0") {
+        return false;
+      }
+      if (stored === "1") {
+        return true;
+      }
+    } catch (error) {
+      // Ignore unavailable storage.
+    }
+    return true;
+  }
+
+  function saveAutoRefresh(enabled) {
+    try {
+      localStorage.setItem(STORAGE_AUTO, enabled ? "1" : "0");
+    } catch (error) {
+      // The setting still applies for the current page.
+    }
+  }
+
+  function setStatus(text, state) {
+    statusEl.textContent = text;
+    statusEl.className = state || "";
+  }
+
+  function request() {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    var params = [
+      "limit=" + pageSize,
+      "offset=" + offset,
+      "sort=" + encodeURIComponent(sortKey),
+      "dir=" + (sortDirection > 0 ? "asc" : "desc")
+    ];
+    if (filters.state !== "all") {
+      params.push("state=" + encodeURIComponent(filters.state));
+    }
+    if (filters.ldn) {
+      params.push("ldn=" + encodeURIComponent(filters.ldn));
+    }
+    if (filters.wport) {
+      params.push("wport=" + encodeURIComponent(filters.wport));
+    }
+    if (filters.ip) {
+      params.push("ip=" + encodeURIComponent(filters.ip));
+    }
+    if (filters.rx) {
+      params.push("rx=" + encodeURIComponent(filters.rx));
+    }
+    socket.send("snapshot?" + params.join("&"));
+  }
+
+  function requestSettings() {
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send("settings");
+    }
+  }
+
+  function cell(row, text, className) {
+    var td = document.createElement("td");
+    td.textContent = text;
+    if (className) {
+      td.className = className;
+    }
+    row.appendChild(td);
+  }
+
+  function ldnCell(row, meter) {
+    var td = document.createElement("td");
+    td.textContent = meter.ldn_display || meter.ldn;
+    td.className = "mono";
+    if (meter.ldn_display && meter.ldn_display !== meter.ldn) {
+      td.title = meter.ldn;
+    }
+    row.appendChild(td);
+  }
+
+  function setActionStatus(text, error) {
+    actionStatus.textContent = text;
+    actionStatus.className = error ? "error" : "ok";
+  }
+
+  function deleteMeter(meter) {
+    var label = meter.ldn_display || meter.ldn;
+    if (!window.confirm(
+      "Delete " + label + " (" + meter.virtual_wport_hex + ")?\n" +
+      "If the meter is online it will be force-disconnected with RLRQ."
+    )) {
+      return;
+    }
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      setActionStatus("offline", true);
+      return;
+    }
+    socket.send("delete?ldn=" + encodeURIComponent(meter.ldn));
+    setActionStatus("deleting " + label + "…", false);
+  }
+
+  function renderRows(meters) {
+    var fragment = document.createDocumentFragment();
+    for (var i = 0; i < meters.length; i++) {
+      var meter = meters[i];
+      var tr = document.createElement("tr");
+      tr.className = meter.row_class || (meter.connected ? "on" : "off");
+      cell(tr, meter.state);
+      ldnCell(tr, meter);
+      cell(tr, meter.virtual_wport_hex);
+      cell(tr, meter.ip_display || meter.ip || "—");
+      cell(
+        tr,
+        meter.traffic ||
+          (Number(meter.rx_bytes).toLocaleString() + " / " + Number(meter.tx_bytes).toLocaleString()),
+        "num"
+      );
+      cell(tr, meter.connects_24h, "num");
+      (function (row, current) {
+        var td = document.createElement("td");
+        td.className = "actions";
+        var button = document.createElement("button");
+        button.type = "button";
+        button.textContent = "Delete";
+        button.title = "Remove from registry and force-disconnect with RLRQ";
+        button.addEventListener("click", function () {
+          deleteMeter(current);
+        });
+        td.appendChild(button);
+        row.appendChild(td);
+      })(tr, meter);
+      fragment.appendChild(tr);
+    }
+    tbody.replaceChildren(fragment);
+  }
+
+  function updateSortIndicators() {
+    var headers = document.querySelectorAll("th[data-key]");
+    for (var i = 0; i < headers.length; i++) {
+      var header = headers[i];
+      header.classList.remove("sorted-asc", "sorted-desc");
+      if (header.getAttribute("data-key") === sortKey) {
+        header.classList.add(sortDirection > 0 ? "sorted-asc" : "sorted-desc");
+      }
+    }
+  }
+
+  function render(snapshot) {
+    total = Number(snapshot.total) || 0;
+    lastMeters = snapshot.meters || [];
+    if (total > 0 && offset >= total) {
+      offset = Math.max(0, Math.floor((total - 1) / pageSize) * pageSize);
+      request();
+      return;
+    }
+    if (total === 0) {
+      offset = 0;
+    }
+    renderRows(lastMeters);
+    updateSortIndicators();
+    pageInfo.textContent = snapshot.page_info || ("0 of " + total);
+    if (snapshot.has_prev === undefined) {
+      prevPage.disabled = offset === 0;
+    } else {
+      prevPage.disabled = !snapshot.has_prev;
+    }
+    if (snapshot.has_next === undefined) {
+      nextPage.disabled = offset + lastMeters.length >= total;
+    } else {
+      nextPage.disabled = !snapshot.has_next;
+    }
+    countEl.textContent = total;
+  }
+
+  function applyServerSettings(settings) {
+    document.getElementById("setting-meter-listen-ip").value =
+      settings.meter_listen_ip || settings.listen_ip || "";
+    document.getElementById("setting-hes-listen-ip").value =
+      settings.hes_listen_ip || settings.listen_ip || "";
+    document.getElementById("setting-meter-port").value = settings.meter_port || "";
+    document.getElementById("setting-hes-port").value = settings.hes_port || "";
+    document.getElementById("setting-dashboard-ip").value = settings.dashboard_ip || "";
+    document.getElementById("setting-dashboard-port").value =
+      settings.dashboard_port == null ? "" : settings.dashboard_port;
+    document.getElementById("config-path").textContent = settings.config_path || "disabled";
+    if (settings.config_path) {
+      configHint.textContent =
+        "Config file: " + settings.config_path +
+        ". Port changes are applied after a gateway restart; environment variables still override the file on startup.";
+      saveConfig.disabled = false;
+    } else {
+      configHint.textContent =
+        "Configuration file is disabled (M2M_CONFIG is not set). Port settings cannot be saved.";
+      saveConfig.disabled = true;
+    }
+  }
+
+  function showConfigStatus(text, error) {
+    configStatus.textContent = text;
+    configStatus.className = error ? "error" : "ok";
+  }
+
+  function showWebStatus(text, error) {
+    webStatus.textContent = text;
+    webStatus.className = error ? "error" : "ok";
+  }
+
+  function resetWebSettings() {
+    refreshIntervalSecs = 5;
+    pageSize = 20;
+    saveRefreshInterval(5);
+    savePageSize(20);
+    intervalInput.value = "5";
+    pageSizeSelect.value = "20";
+    setAutoEnabled(true);
+    offset = 0;
+    request();
+    showWebStatus("reset to defaults", false);
+  }
+
+  function handleConfigResponse(message) {
+    if (message.ok) {
+      showConfigStatus(message.message || "saved", false);
+    } else {
+      showConfigStatus(message.error || "save failed", true);
+    }
+  }
+
+  function handleDeleteResponse(message) {
+    if (!message.ok) {
+      setActionStatus(message.error || "delete failed", true);
+      return;
+    }
+    var suffix = "";
+    if (message.disconnected) {
+      suffix = message.rlrq_sent ? " (disconnected, RLRQ sent)" : " (disconnected)";
+    }
+    setActionStatus("deleted " + (message.ldn || "") + suffix, false);
+    request();
+  }
+
+  function saveGatewaySettings() {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      showConfigStatus("offline", true);
+      return;
+    }
+    var params = [
+      "meter_listen_ip=" + encodeURIComponent(document.getElementById("setting-meter-listen-ip").value.trim()),
+      "hes_listen_ip=" + encodeURIComponent(document.getElementById("setting-hes-listen-ip").value.trim()),
+      "meter_port=" + encodeURIComponent(document.getElementById("setting-meter-port").value.trim()),
+      "hes_port=" + encodeURIComponent(document.getElementById("setting-hes-port").value.trim()),
+      "dashboard_ip=" + encodeURIComponent(document.getElementById("setting-dashboard-ip").value.trim()),
+      "dashboard_port=" + encodeURIComponent(document.getElementById("setting-dashboard-port").value.trim())
+    ];
+    showConfigStatus("saving…", false);
+    socket.send("config?" + params.join("&"));
+  }
+
+  function selectTab(name) {
+    var buttons = document.querySelectorAll(".tab");
+    for (var i = 0; i < buttons.length; i++) {
+      var button = buttons[i];
+      button.classList.toggle("active", button.getAttribute("data-tab") === name);
+    }
+    document.getElementById("tab-meters").hidden = name !== "meters";
+    document.getElementById("tab-settings").hidden = name !== "settings";
+  }
+
+  function bindTabs() {
+    var buttons = document.querySelectorAll(".tab");
+    for (var i = 0; i < buttons.length; i++) {
+      (function (button) {
+        button.addEventListener("click", function () {
+          selectTab(button.getAttribute("data-tab"));
+        });
+      })(buttons[i]);
+    }
+  }
+
+  function selectSettingsTab(name) {
+    var buttons = document.querySelectorAll(".subtab");
+    for (var i = 0; i < buttons.length; i++) {
+      var button = buttons[i];
+      button.classList.toggle("active", button.getAttribute("data-subtab") === name);
+    }
+    document.getElementById("settings-web").hidden = name !== "web";
+    document.getElementById("settings-gateway").hidden = name !== "gateway";
+  }
+
+  function bindSubtabs() {
+    var buttons = document.querySelectorAll(".subtab");
+    for (var i = 0; i < buttons.length; i++) {
+      (function (button) {
+        button.addEventListener("click", function () {
+          selectSettingsTab(button.getAttribute("data-subtab"));
+        });
+      })(buttons[i]);
+    }
+  }
+
+  function bindSorting() {
+    var headers = document.querySelectorAll("th[data-key]");
+    for (var i = 0; i < headers.length; i++) {
+      (function (header) {
+        header.addEventListener("click", function () {
+          var key = header.getAttribute("data-key");
+          if (sortKey === key) {
+            sortDirection = -sortDirection;
+          } else {
+            sortKey = key;
+            sortDirection = 1;
+          }
+          offset = 0;
+          updateSortIndicators();
+          request();
+        });
+      })(headers[i]);
+    }
+  }
+
+  function bindTextFilter(id, key) {
+    var input = document.getElementById(id);
+    var handle = null;
+    input.addEventListener("input", function () {
+      if (handle) {
+        clearTimeout(handle);
+      }
+      handle = setTimeout(function () {
+        filters[key] = input.value.trim();
+        offset = 0;
+        request();
+      }, 300);
+    });
+  }
+
+  function bindFilters() {
+    var stateFilter = document.getElementById("filter-state");
+    stateFilter.addEventListener("change", function () {
+      filters.state = stateFilter.value;
+      offset = 0;
+      request();
+    });
+    bindTextFilter("filter-ldn", "ldn");
+    bindTextFilter("filter-wport", "wport");
+    bindTextFilter("filter-ip", "ip");
+    bindTextFilter("filter-rx", "rx");
+  }
+
+  function setAuto(enabled) {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+    if (enabled) {
+      timer = setInterval(request, refreshIntervalSecs * 1000);
+    }
+  }
+
+  function setAutoEnabled(enabled) {
+    webAutoCheckbox.checked = enabled;
+    saveAutoRefresh(enabled);
+    setAuto(enabled);
+  }
+
+  function connect() {
+    setStatus("connecting…");
+    socket = new WebSocket(url);
+
+    socket.onopen = function () {
+      setStatus("online", "online");
+      requestSettings();
+      request();
+    };
+
+    socket.onmessage = function (event) {
+      try {
+        var message = JSON.parse(event.data);
+        if (message.type === "settings") {
+          applyServerSettings(message);
+        } else if (message.type === "config") {
+          handleConfigResponse(message);
+        } else if (message.type === "delete") {
+          handleDeleteResponse(message);
+        } else if (message.type === "snapshot" || message.meters) {
+          render(message);
+        }
+      } catch (error) {
+        setStatus("bad snapshot", "offline");
+      }
+    };
+
+    socket.onclose = function (event) {
+      var detail = "";
+      if (event.code) {
+        detail = " (" + event.code + (event.reason ? ": " + event.reason : "") + ")";
+      }
+      setStatus("offline" + detail, "offline");
+      socket = null;
+      setTimeout(connect, 2000);
+    };
+
+    socket.onerror = function () {
+      setStatus("error: " + url, "offline");
+    };
+  }
+
+  function initSettings() {
+    intervalInput.value = String(refreshIntervalSecs);
+    pageSizeSelect.value = String(pageSize);
+    webAutoCheckbox.checked = autoRefresh;
+    intervalInput.addEventListener("change", function () {
+      var value = Math.round(Number(intervalInput.value));
+      if (!Number.isFinite(value) || value < 1 || value > 3600) {
+        value = refreshIntervalSecs;
+      }
+      refreshIntervalSecs = value;
+      intervalInput.value = String(value);
+      saveRefreshInterval(value);
+      if (webAutoCheckbox.checked) {
+        setAuto(true);
+      }
+    });
+    pageSizeSelect.addEventListener("change", function () {
+      pageSize = Number(pageSizeSelect.value);
+      savePageSize(pageSize);
+      offset = 0;
+      request();
+    });
+    saveConfig.addEventListener("click", saveGatewaySettings);
+    document.getElementById("reset-web").addEventListener("click", resetWebSettings);
+  }
+
+  document.getElementById("refresh").addEventListener("click", request);
+  webAutoCheckbox.addEventListener("change", function (event) {
+    setAutoEnabled(event.target.checked);
+  });
+  prevPage.addEventListener("click", function () {
+    if (offset > 0) {
+      offset = Math.max(0, offset - pageSize);
+      request();
+    }
+  });
+  nextPage.addEventListener("click", function () {
+    if (offset + pageSize < total) {
+      offset += pageSize;
+      request();
+    }
+  });
+
+  bindTabs();
+  bindSubtabs();
+  bindSorting();
+  bindFilters();
+  initSettings();
+  setAuto(autoRefresh);
+  connect();
+})();
+</script>
+</body>
+</html>

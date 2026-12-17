@@ -1,2 +1,5 @@
 target/
 *.pdf
+
+# Demo NVM backends (tcp-pc-server defaults: cosem-ic.bin, cosem-keys.bin)
+cosem-*.bin

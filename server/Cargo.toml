@@ -31,3 +31,14 @@ block_transfer_with_get_or_read = []
 # then uses smaller blocks; still fits a ciphered AARE). Enabled by
 # `tcp-pc-server` via `--features tx-buf-120`.
 tx-buf-120 = []
+# Green Book Ed.10, 10.9.2 gateway protocol pre-fixed fields (`0xE6`/`0xE7`).
+gateway-protocol = []
+# Server-initiated reverse connection configured by a `Push setup` object
+# (class 40): resolve the destination/timing and open the connection through a
+# `ConnectionManager` (the OS TCP implementation lives in `tcp-channel`).
+connection-manager = ["tcp"]
+# Secure-wipe the receive buffer after each processed frame (defense in depth).
+# Off by default: zeroing `rx` costs CPU. When enabled, the decrypted plaintext
+# of ciphering APDUs (and plaintext LLS secrets) is zeroed in `clear_rx` and on
+# `Session` drop via volatile writes (not elided by the compiler).
+wipe-rx = []

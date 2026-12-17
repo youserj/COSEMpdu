@@ -356,6 +356,21 @@ impl<const N: usize> OctetString<N> {
         }
         Ok(Self::new(data)) // new is already safe after the check
     }
+
+    /// Number of bytes actually stored.
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether no bytes are stored.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The stored bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
 }
 impl<const N: usize> Default for OctetString<N> {
     fn default() -> Self {
@@ -372,6 +387,13 @@ impl<const N: usize> PartialEq for OctetString<N> {
     }
 }
 impl<const N: usize> Eq for OctetString<N> {}
+
+impl<const N: usize> core::hash::Hash for OctetString<N> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        // Consistent with `PartialEq`: length + bytes.
+        core::hash::Hash::hash(&self.buf[..self.len], state);
+    }
+}
 
 impl<const N: usize> core::fmt::Debug for OctetString<N> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

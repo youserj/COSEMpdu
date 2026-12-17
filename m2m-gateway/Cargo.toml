@@ -1,0 +1,34 @@
+[package]
+name = "m2m-gateway"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Transparent, lightweight M2M gateway for AMI/ASKUE systems (DLMS/COSEM Wrapper over TCP)"
+
+[dependencies]
+cosempdu = { path = "../cosempdu" }
+dlms1 = { path = "../DLMS1" }
+server = { path = "../server", features = ["tcp"] }
+tokio = { version = "1", features = ["net", "io-util", "time", "sync", "rt-multi-thread", "macros"] }
+anyhow = "1"
+socket2 = "0.6"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+futures-util = "0.3"
+
+[features]
+default = ["management-ld", "management-gbt", "gb-gateway-protocol"]
+# Gateway Management Logical Device (wPort = 1): a COSEM server exposing the
+# meter table as `SAP assignment` (class 17) to HES.
+management-ld = []
+# `get-response-with-datablock` / `get-request-next` for large SAP tables
+# (enables the server's block-transfer conformance).
+management-gbt = ["management-ld", "server/block_transfer_with_get_or_read"]
+# Green Book Ed.10, 10.9.2 gateway protocol pre-fixed fields (`0xE6`/`0xE7`)
+# on the HES listener: route by the physical device address = virtual wPort.
+gb-gateway-protocol = ["server/gateway-protocol"]
+# Secure-wipe the server session's receive buffer after each frame.
+wipe-rx = ["server/wipe-rx"]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "io-util", "time", "sync", "rt-multi-thread", "macros", "signal"] }
+tcp-channel = { path = "../tcp-channel" }

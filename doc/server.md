@@ -27,7 +27,6 @@ pub struct Settings {
     pub conformance: Conformance,     // согласованный (AARQ/AARE)
     pub assoc_idx: u8,                // индекс Association LN в каталоге (AttrKey.object)
     pub client_sap: u8,               // 0x10 public / 0x20 reader / 0x30 configurator
-    pub authenticated: bool,          // аутентификация выбрана (sender-acse-requirements, бит 0)
     pub app_context: ApplicationContextName, // шифрование → is_ciphered()
     pub system_title_c: Option<SystemTitle>, // calling-AP-title клиента (из AARQ)
     pub dedicated_slot: u8,           // индекс в Pools::dedicated (ключ + пара IC); NO_SLOT — нет
@@ -35,7 +34,7 @@ pub struct Settings {
     pub pdu_overhead: u8,             // сколько байт заголовка среды зарезервировано в rx и tx буферах
     pub block_slot: u8,               // индекс в Pools::blocks; NO_SLOT — нет передачи
     pub hls_slot: u8,                 // индекс в Pools::hls; NO_SLOT — нет handshake
-    pub state: AssociationState,
+    pub state: State,                 // AssociationState (биты 0..1) + authenticated (бит 2), один u8
 }
 ```
 
@@ -55,8 +54,15 @@ pub struct Settings {
 AARE (`server-max-receive-pdu-size = max_receive_pdu`), при согласовании `tx_max`
 и в вычисляемом `xDLMS_context_info` (атрибут 5). Оверхед выставляется в
 `process_request` (`TransportRef::pdu_overhead`); вне транспорта
-(`Settings::with_sap`, тесты) действует `DEFAULT_PDU_OVERHEAD` (0 или 8), так что
-размер остаётся 1024.
+(`Settings::with_sap`, тесты) действует `DEFAULT_PDU_OVERHEAD` (0 или 8).
+
+Размер APDU — compile-time константа:
+
+- `MAX_APDU = 2048`, `DEFAULT_MAX_PDU = 2048`;
+- `RX_BUF`/`TX_BUF` — примерно 2056 байт (если не включён `tx-buf-120`).
+
+`m2m-gateway` использует собственный `MAX_APDU_LEN = 2048` и от `server::MAX_APDU`
+не зависит.
 
 ```rust
 
@@ -225,7 +231,7 @@ HAL (embassy-net / smoltcp / UART+DMA); ядро не меняется.
 `A` — **const-параметр для экономии RAM**: каждый слот — это полный `Settings`
 (~72 B). По умолчанию `A = ASSOC_SLOTS = 3` (public/reader/configurator — все три
 уровня). Под давлением по RAM можно объявить `Session<1>`/`Session<2>` и вызвать
-`LogicalDevice::on_connect::<A>`; `A` должно покрывать число уровней, которые могут
+`ConnectionManager::on_connect::<A>`; `A` должно покрывать число уровней, которые могут
 ассоциироваться одновременно, иначе лишний AARQ не найдёт свободный слот.
 
 ### Привязка сессии к серверу (B2)
@@ -240,18 +246,20 @@ HAL (embassy-net / smoltcp / UART+DMA); ядро не меняется.
 ```
 read #1 → (frame, len)                 // channel.read(session.rx_mut())
 route по frame.destination_port()      // wPort (wrapper) / HDLC-адрес
-server[sap].attach(&mut session, dest, frame.source_port())?
+connection_manager.attach(&mut session, server_sap, dest, frame.source_port())?
 process_request(..., &mut pools)       // дальше как обычно
-on_disconnect_session(&session, &mut pools)  // сервер берётся из session.server_sap
+connection_manager.release(&session); server.on_disconnect_session(&session, &mut pools)
 ```
 
-`attach` проверяет адрес (`Error::ForeignAddress`), занимает слот счётчика своей
-медиа (`Error::NoSlot` при переполнении), выставляет `transport_ref` (source wPort
-или HDLC-адрес) и `session.server_sap`. Повторный `attach` к тому же серверу —
-no-op, к другому — `Error::AlreadyBound`. `on_disconnect_session` для непривязанной
-сессии ничего не освобождает (слот не занимался).
+`ConnectionManager::attach` проверяет адрес (`Error::ForeignAddress`), занимает слот
+счётчика своей медиа (`Error::NoSlot` при переполнении), выставляет `transport_ref`
+(source wPort или HDLC-адрес) и `session.server_sap`. Повторный `attach` к тому же
+серверу — no-op, к другому — `Error::AlreadyBound`. `LogicalDevice::on_disconnect_session`
+освобождает только AL-ресурсы (dedicated/block/HLS и GUEK); транспортный слот
+освобождает `ConnectionManager::release` (в `Dispatcher::close`). Для непривязанной
+сессии оба ничего не освобождают (слот не занимался).
 
-`on_connect` остаётся сахаром для одного сервера: `Session::new(...Unbound)` +
+`ConnectionManager::on_connect` — сахар для одного сервера: `Session::new(...Unbound)` +
 `attach` с `dest = server_sap` (`client = 0`).
 
 Ограничение (TODO): на общей HDLC-шине адрес есть в каждом кадре, поэтому для
@@ -261,11 +269,11 @@ no-op, к другому — `Error::AlreadyBound`. `on_disconnect_session` дл
 ### `Dispatcher` (фаза 3)
 
 `server/src/dispatcher.rs`, `pub use dispatcher::Dispatcher`. Владеет
-`&mut Pools` и `&mut [LogicalDevice<N>]`, валидирует уникальность `server_sap`
-(`Error::DuplicateServerSap`). API:
+`&mut Pools`, `&mut ConnectionManager<N>` и `&mut [LogicalDevice<N>]`, валидирует
+уникальность `server_sap` (`Error::DuplicateServerSap`). API:
 
 ```rust
-let mut d = Dispatcher::<N, D, BT, H>::new(&mut pools, &mut servers)?;
+let mut d = Dispatcher::<N, D, BT, H>::new(&mut pools, &mut connection_manager, &mut servers)?;
 d.bind_and_process(&mut session, received)?; // первый WPDU: маршрут + attach + обработка
 d.process(&mut session, received)?;          // далее: сервер из session.server_sap
 d.close(&mut session);                       // освободить слоты и отвязать
@@ -280,8 +288,10 @@ d.close(&mut session);                       // освободить слоты 
 ### Готовый агрегат: `server::PhysicalDevice` и пример `ex_ph_device`
 
 `server::PhysicalDevice<M, N, D, BT, H>` — это обобщённый агрегат физического
-устройства: массив `logical_devices: [LogicalDevice<N>; M]` плюс общий `Pools<D, BT, H>`,
-методы `logical_device`/`logical_device_mut` и `dispatcher()` (feature `tcp`/`ble`).
+устройства: массив `logical_devices: [LogicalDevice<N>; M]` плюс общий `Pools<D, BT, H>`
+и media-level `connection_manager: ConnectionManager<N>` (Green Book 4.8 / Figure 6:
+`TCP connection manager` / `media specific connection manager`), методы
+`logical_device`/`logical_device_mut` и `dispatcher()` (feature `tcp`/`ble`).
 Он не создаёт каталог объектов сам (каталоги прикладные), а связывает готовые
 логические устройства с общими пулами.
 
@@ -297,20 +307,27 @@ RAM-слоты (LDN в слоте 0 + LLS-секреты в слотах 2/3, у
 занимается на принятом AARQ (`association_insert`) и освобождается на RLRQ
 (`association_release`).
 
-`LogicalDevice` хранит только каталог объектов, реестр атрибутов, `proposed_conformance`
-и пулы-счётчики транспортных слотов (лимит `N`).
+`LogicalDevice` хранит только каталог объектов, реестр атрибутов, `proposed_conformance`,
+security/NVM-состояние — транспортные слоты и HDLC-адрес вынесены в device-level
+`ConnectionManager<N>`.
 
 ```rust
-impl<const N: usize> LogicalDevice<N> {
+/// Media-level менеджер соединений физического устройства (общий для всех LD).
+impl<const N: usize> ConnectionManager<N> {
+    pub const fn new() -> Self;
+    #[cfg(feature = "optical")]
+    pub fn set_hdlc_address(&mut self, address: u16); // один HDLC-адрес на optical-порт
+
     // Жизненный цикл соединения
-    pub fn on_connect<const A: usize>(&mut self, media: Media) -> Result<Session<A>, Error>; // занять слот → Session<A>
-    pub fn on_disconnect(&mut self, media: Media);                          // освободить слот
-
-    // Несколько серверов на одном физическом входе (B2): привязка после
-    // маршрутизации первого WPDU по destination wPort / HDLC-адресу.
+    pub fn on_connect<const A: usize>(&mut self, server_sap: u16, media: Media)
+        -> Result<Session<A>, Error>;                            // занять слот → Session<A>
     pub fn attach<const A: usize>(&mut self, session: &mut Session<A>,
-                                  dest: u16, client: u16) -> Result<(), Error>;
+                                  server_sap: u16, dest: u16, client: u16)
+        -> Result<(), Error>;                                    // B2: после маршрутизации
+    pub fn release<const A: usize>(&mut self, session: &Session<A>); // освободить слот
+}
 
+impl<const N: usize> LogicalDevice<N> {
     // DLMS-слой (без сетевого I/O — читает rx, пишет tx; части сессии через Session::parts())
     // Свой wPort — `server_sap`; AA выбирается по source wPort кадра.
     pub fn process_request<const D: usize, const BT: usize, const H: usize>(
@@ -322,15 +339,16 @@ impl<const N: usize> LogicalDevice<N> {
     // Get-Request (Normal) → Get-Response; принимает декодированные owned-поля
     pub fn handle_get(&self, invoke: InvokeIdAndPriority, descriptor: CosemAttributeDescriptor, ctx: &Settings, buf: &mut ByteBuffer<'_>) -> Result<usize, Error>;
 
-    // Весь цикл соединения (AARQ/AARE, GET/SET, RLRQ — через process_request)
-    pub async fn serve<C: Channel<Frame = Wrapper>>(&mut self, media: Media, channel: C) -> Result<(), Error>;
+    // Освободить AL-ресурсы соединения (dedicated/block/HLS/GUEK)
+    pub fn on_disconnect_session<const A: usize, const D: usize, const BT: usize, const H: usize>(
+        &mut self, session: &Session<A>, pools: &mut Pools<D, BT, H>);
 }
 ```
 
 Поток на одно соединение:
 
 ```
-on_connect::<A>(media) -> Session<A>
+ConnectionManager::on_connect::<A>(server_sap, media) -> Session<A>
       │
       ▼  (цикл обслуживания: read → process → write)
 (received, apdu_len) = channel.read(session.rx_mut())  // порты кадра + APDU в буфер
@@ -339,7 +357,7 @@ send = process_request(associations, rx, tx, received)  // AARQ/Get/Set/RLRQ
 if send { channel.write(session.tx()) }
       │  … до таймаута/закрытия/ошибки (RLRQ соединение не закрывает)
       ▼
-on_disconnect(media)
+connection_manager.release(&session); server.on_disconnect_session(&session, &mut pools)
 ```
 
 `Channel::read -> Result<(Self::Frame, usize), Error>`: `Frame` несёт только адресацию
@@ -430,17 +448,16 @@ HDLC-сегментация и подтверждения I-кадров ост�
   на мусорном кадре. `own_address() -> u16` — общее имя для «своего» адреса на среде:
   Wrapper — это `source wPort`, HDLC — собственный (upper) адрес сервера из `HdlcState`
   (в принятых кадрах клиент ставит его в `destination`), поэтому имя нейтральное, не
-  `source`/`destination`. Адрес HDLC настраивается в `HdlcPool` (как `wPort` в
-  `WrapperPool`) через `LogicalDevice::set_hdlc_address` и копируется в `HdlcState` при
-  `on_connect`.
+  `source`/`destination`. Адрес HDLC и счётчики слотов принадлежат device-level
+  `ConnectionManager` (`ConnectionManager::set_hdlc_address`), адрес копируется в
+  `HdlcState` при `ConnectionManager::on_connect`.
 - `handle_get` декодирует `Get-Request` в owned-`Copy` поля (`InvokeIdAndPriority`,
   `CosemAttributeDescriptor`) — ссылка на буфер приёма гаснет сразу; обработка
   идёт по частям сессии (`session.parts()`), мьютекс `LogicalDevice` держится только на
   разбор/кодирование.
-- `serve` — обёртка `on_connect` → цикл (приватный `handle_request`, включая AARQ
-  и отброс фреймов с чужим `destination wPort`) → `on_disconnect` для однопоточного
-  embedded-сценария. `tcp-pc-server` вместо неё делает read/process/write вручную,
-  не удерживая мьютекс на I/O.
+- `tcp-pc-server` (и server-initiated `PhysicalDevice::serve_push_connection`)
+  делают read/process/write вручную, не удерживая мьютекс на I/O; `handle_request`
+  (AARQ и отброс фреймов с чужим `destination wPort`) доступен для тестов.
 
 ## HLS-аутентификация (4-pass handshake)
 
@@ -500,10 +517,10 @@ struct HlsHandshake {
 получает `rejected-transient`. Слот освобождается после pass 3/4, на RLRQ и при
 дисконнекте (`on_disconnect_session`).
 
-ВАЖНО: пул убирает только HLS-сериализацию. Два HLS-AA, использующие **GUEK**,
-всё равно не могут работать одновременно: `guek_owner` — глобальный (одна пара
-IC на сервер). Для конкурентного HLS нужен dedicated key на каждую AA (или
-per-client IC в будущем).
+ВАЖНО: пул убирает только HLS-сериализацию. Два HLS-AA, использующие GUEK
+**одного** Security setup, всё равно не могут работать одновременно:
+`guek_owner` ведётся на слот setup (резолв по `security_setup_reference`). Для
+конкурентного HLS нужен dedicated key на каждую AA (или отдельный Security setup).
 
 ### Фичи ACSE-полей (cosempdu)
 
@@ -546,17 +563,42 @@ pub trait Nvm: Send + Sync {
 }
 ```
 
-Подключение: `server.set_nvm(&'static mut nvm, offset)`.
+Подключение: `server.set_nvm_ic(&'static mut nvm, ic_offset)` (hot — счётчики) +
+`server.set_nvm_keys(&'static mut nvm, key_offset)` (cold — ключи) +
+`server.set_nvm_persistent(&'static mut nvm, attr_offset, slot_len)` (значения
+`Persistent`-атрибутов). Это независимые backend'ы/области: IC переписывается на
+каждый защищённый APDU, ключи — только при `key_transfer`, атрибуты — пачкой по
+`flush_persistent`.
 
-- **Invocation counters (реализовано).** Пара GUEK — `LogicalDevice::server_glo_ic` /
-  `LogicalDevice::client_glo_ic` — персистится 12-байтной записью (`magic "KIC1"` + два
-  `u32` BE) на `offset` на каждое изменение. При старте:
-  `set_security_keys` → `set_nvm` → `LogicalDevice::load_invocation_counters()`.
-  Счётчики dedicated key — в `Settings` (per-AA) и не персистятся.
+`Persistent`-атрибуты: SET помечает RAM-слот dirty; `flush_persistent(scratch)`
+кодирует только dirty-слоты, пишет их фиксированными записями
+`magic|len|crc32|payload` и делает один `commit`; `load_persistent(scratch)`
+восстанавливает их на старте (битая запись → заводской дефолт). `scratch` —
+буфер вызывающего не меньше `slot_len`.
+
+Подробно про форматы, forward window и варианты носителя (FRAM in-place /
+Flash ring) — [`doc/nvm.md`](nvm.md); стратегии именно hot-региона —
+[`doc/hot_nvm.md`](hot_nvm.md).
+
+- **Ключи (реализовано).** `SecurityKeys` (`KEK`/`GUEK`/`GBEK`/`GAK`) пишутся
+  68-байтной записью (`magic "KEY1"` + четыре ключа) **на слот Security setup**:
+  адрес `key_offset + slot*NVM_KEY_LEN`. Пишутся после `key_transfer` или
+  `set_security_keys` (best effort, в RAM уже зафиксированы). При старте
+  `load_security_keys()` восстанавливает все провижиненные слоты (пустая запись
+  оставляет RAM-дефолты).
+- **Invocation counters (реализовано).** Пара GUEK — `SecuritySetupState::glo_server_ic` /
+  `glo_client_ic` — персистится 12-байтной записью (`magic "KIC1"` + два
+  `u32` BE) **на слот Security setup**: адрес `ic_offset + slot*NVM_IC_LEN`
+  (место на `MAX_SECURITY_SETUPS`), на каждое изменение. При старте:
+  `set_security_keys` → `set_nvm_ic`/`set_nvm_keys` → `load_security_keys` →
+  `LogicalDevice::load_invocation_counters()` (загружает все провижиненные
+  слоты). Счётчики dedicated key — в `Settings` (per-AA) и не персистятся.
 - Значения видны как Data-объект `0-b-43-1-e-255` (Blue Book 6.2.36):
   `LogicalDevice::INVOCATION_COUNTER_OBIS` (`0.0.43.1.1.255`, в дефолтном каталоге под
-  фичей `hls-gmac`) хранит IC из IV, **пришедшего от клиента** (per-channel
-  ожидание сервера), тип `double-long-unsigned`. Исходящий счётчик сервера —
+  фичей `hls-gmac`) хранит IC из IV, **пришедшего от клиента**, тип
+  `double-long-unsigned`. Наш сервер ведёт счётчик **per-key** (GB 9.2.3.3.7.3),
+  а не per-channel: любой `b` резолвится по `e` в тот же слот setup'а (алиас
+  OBIS), поэтому отдельные каналы не требуют состояния. Исходящий счётчик сервера —
   внутренний, объектом не публикуется (клиенту он не нужен: IC есть в security
   header каждого ответа).
 - Старт общих `Persistent`-атрибутов: загрузить из NVM → `assign`.
@@ -564,6 +606,25 @@ pub trait Nvm: Send + Sync {
   `encode` → `save` (батчем) → один `commit`.
 - **Асинхронность (будущее):** `load`/`save`/`commit` — блокирующие операции с ожиданием;
   в будущем станут `async fn` (Tokio/Embassy).
+
+## Зануление секретов в RAM
+
+`server/src/wipe.rs::secure_wipe(&mut [u8])` — `write_volatile` каждого байта +
+`compiler_fence(SeqCst)`, `#[inline(never)]`, чтобы компилятор не выкинул
+«мёртвые» записи. Применяется к:
+
+- `SecurityKeys::wipe()` — KEK/GUEK/GBEK/GAK (в т.ч. копия параметра
+  `set_security_keys`, при ошибках `key_transfer`);
+- `HlsChallenge` / `HlsHandshake` — при старте нового handshake и при
+  освобождении слота `HlsPool`;
+- `DedicatedKey::wipe()` — при освобождении слота `DedicatedPool`;
+- `Aes128` — `impl Drop` зануляет раундовые ключи `rk`;
+- временные буфера `key_transfer` и локальный `stoc` в `open_service` — на всех
+  путях выхода (`change_HLS_secret` пишет прямо в слот атрибута, его секрет —
+  в `rx` и покрывается `wipe-rx`).
+
+Зануление `rx` (расшифрованный plaintext) — отдельно, под opt-in фичей
+`wipe-rx` (см. [`doc/protected_apdu.md`](protected_apdu.md)).
 
 ## Требования
 
@@ -607,7 +668,8 @@ pub trait Nvm: Send + Sync {
   `[(block_number+1)*capacity, …)`. По Green Book 9.4.6.3 клиент присылает в
   `Get-Request-Next` номер **полученного** блока (подтверждение), и сервер
   отправляет блок `+1`. Если свободной ячейки пула нет — `temporary-failure`
-  (передача не стартует). Пока идёт передача, **SET того же атрибута** отклоняется
+  (передача не стартует). Пока идёт передача, **SET того же атрибута** (из любой
+  AA устройства — пул общий) отклоняется
   `temporary-failure`; неверное подтверждение → `long-get-aborted`, а Next без
   активной передачи → `no-long-get-in-progress` (оба — last-block datablock).
   Состояния и алгоритм (диаграммы) — [block_transfer.md](block_transfer.md).
@@ -617,7 +679,8 @@ pub trait Nvm: Send + Sync {
 - Модель конкурентности: `Session` (с буферами `rx`/`tx`) принадлежит вызывающему.
 - Мульти-AA на одном соединении: контексты AA — `[Option<Settings>; A]`; маршрутизация
   по client wPort. `A` — const-параметр `Session<const A: usize = ASSOC_SLOTS>`:
-  по умолчанию 3 (все уровни), уменьшается до 1–2 для экономии RAM (`on_connect::<A>`).
+  по умолчанию 3 (все уровни), уменьшается до 1–2 для экономии RAM
+  (`ConnectionManager::on_connect::<A>`).
 - Диспетчеризация `dispatch` работает с `Option<usize>`: `Some(n)` — в `tx`
   лежит `n`-байтовый APDU ответа, `None` — **отправлять нечего**: APDU отброшен
   или его ответ подавлен (неподтверждённая AA), сессия продолжается.
@@ -704,7 +767,7 @@ pub trait Nvm: Send + Sync {
 - Action-Request (`[195]`, только `normal`): доступ и состав методов — декларативные.
   `METHODS` ([`MethodSpec`]: OBIS + method_id + `MethodAccess`) резолвится
   `merge_methods` в ROM-таблицу `MethodDesc` (индекс объекта + method_id +
-  права); `LogicalDevice::with_methods(&METHODS)` подключает её. `handle_action`
+  права); `LogicalDevice::new(..., &METHODS, ...)` передаёт её в конструктор. `handle_action`
   ищет запись бинарным поиском, проверяет `MethodAccess::can_call(settings)`
   (per-SAP + authenticated) и затем `match` по `(class_id, method_id)`
   вызывает отдельный обработчик (`server/src/methods.rs`). `object_list`
@@ -734,6 +797,16 @@ pub trait Nvm: Send + Sync {
   (через `LogicalDevice::security_setup_reference(assoc_idx)`), находит по OBIS объект
   Security setup (class_id 64) и читает его `security_suite` (attr 3).
   Отсутствие ссылки (LLS, reader) → fallback `AesGcm128`.
+- `application_context_name` (Association LN attr 4) теперь **хранится** на инстансе
+  `AssociationLn` (`AssociationLn::with_client_sap_context`): public/reader —
+  `LN` без шифрования; configurator — `LN_WITH_CIPHERING` при фиче `hls-gmac`
+  (есть attr 9), иначе `LN`. Активная AA отдаёт negotiated `Settings.app_context`,
+  чужая/неактивная — сохранённый контекст. AARQ принимается по допустимому
+  набору (`LN` всегда; `LN_WITH_CIPHERING` только при наличии attr 9), потому что
+  одна ассоциация может обслуживать и HLS (plain LN), и GUEK-ciphering — строгое
+  равенство отклонило бы валидного клиента. **Compile-time guard**: конфигурация
+  `Ciphering` требует наличия attr 9 в реестре (const-проверка дефолтного
+  каталога; для кастомных — `debug_assert` в `with_capacity`).
 - Security setup — общий (shared) объект: доступен только ассоциации, которая
   ссылается на него через `security_setup_reference` (attr 9). Ограничение
   «одна ассоциация на уровень клиента» позволяет выразить это обычным
@@ -768,19 +841,55 @@ pub trait Nvm: Send + Sync {
   Без выбранной ассоциации (`assoc_idx == u8::MAX`) alias не разрешается.
   Значение — owned `XdlmsContextInfoValue` (`conformance: bit-string`,
   `max_receive_pdu_size`, `max_send_pdu_size`, `dlms_version_number`,
-  `quality_of_service = 0`, `cyphering_info`). Conformance
-  сервера — `LogicalDevice::supported_conformance()` (одинакова для всех ассоциаций
-  данного `LogicalDevice<N>`); поле `LogicalDevice.proposed_conformance` удалено, AARQ
-  пересекает `req.proposed_conformance` с `LogicalDevice::supported_conformance()`.
-  Значение собирается `LogicalDevice::supported_conformance()` через
-  `Conformance::from_bits` по реально реализованным сервисам: `general-protection` зависит от фичи
-  `hls-gmac`, GBT (бит 2) не заявляется, бит 11 — от фичи
+  `quality_of_service = 0`, `cyphering_info`). Для **активной** AA `conformance`
+  = `Settings.conformance` (negotiated); для **неактивной/чужой** — `SERVER_CONFORMANCE`
+  (возможности сервера, Blue Book 5.4.5 «supported by the server»). AARQ
+  пересекает `req.proposed_conformance` с `offered_conformance(&Conformances, &Settings)`:
+  `Conformances` — две строки (`unauthenticated`/`authenticated`) по уровням
+  (public/reader/configurator) с **полным `Conformance`** в ячейке, вычисленные
+  `offered_conformance_table(attrs, methods)` (const fn) из фактического
+  `Access`/`MethodAccess`: `set` предлагается, только если у уровня есть хоть один
+  writable-атрибут, `action` — если есть callable-метод, `get` — если есть
+  readable-атрибут (плюс гейтинг `attribute0-with-get` и block-transfer по `get`);
+  таблица хранится в `LogicalDevice` (вычисляется в конструкторе из `attrs`/`methods`). На рантайме
+  `offered_conformance` пересекает её с build-битами и гейтит `general_protection`
+  по ciphering.
+  Оба значения собираются через `Conformance::from_bits` по реально
+  реализованным сервисам: `general-protection` зависит от фичи `hls-gmac`,
+  GBT (бит 2) не заявляется, бит 11 — от фичи
   `block_transfer_with_get_or_read` (она требует непустой блок-пул, `BT > 0`;
   это проверяет `Dispatcher::new`), а биты 12/13/14/21/22 — только после
   реализации соответствующих сервисов.
+- Enforcement согласованного conformance: `dispatch` проверяет биты
+  `get`/`set`/`action` перед вызовом `process_get`/`process_set`/`process_action`
+  в состоянии `Associated`; сервис вне согласованного блока → Table 89
+  `exception-response` (`service-not-allowed` + `service-not-supported`, Green Book
+  9.4.6.1: клиент не должен запрашивать такие сервисы). Проверка стоит в одной
+  точке `dispatch`, поэтому покрывает и расшифрованные ciphered-APDU
+  (`process_protected` повторно входит в `dispatch`). HLS pass 3 (`ACTION` в
+  состоянии `Associating`) намеренно не гейтится.
 - Валидация AARQ: `calling-AP-title` → `system_title_c`; при шифровании
   calling-AP-title обязателен (иначе acse-service-provider: no-reason-given);
   `called-AP-title` при наличии сверяется с server-system-title.
+- Установление и освобождение AA разнесены по модулям под `cfg(any(tcp, ble))`:
+  - `server/src/open_service.rs` — COSEM-OPEN (Green Book 9.3.2): `process_aarq`,
+    `verify_lls_secret`, `start_hls_handshake`, `start_hls_gmac`, AARE-кодирование
+    (`UserInformation`, `put_aare`, `reject_aarq`, теги);
+  - `server/src/release_service.rs` — COSEM-RELEASE (9.3.3): `handle_release` и
+    `release_user_information`;
+  - `server/src/ciphered_initiate.rs` — общие для обоих шифрованные
+    `InitiateRequest`/`InitiateResponse` (`decipher_initiate_request`,
+    `build_initiate_response_user_information`, `ciphered_initiate_header`).
+  Модули — потомки crate-root, поэтому видят приватные поля и helper'ы
+  `LogicalDevice`; наружу открыты `process_aarq`, `start_hls_handshake` (тест) и
+  `handle_release` (`pub(super)`).
+- Защищённое освобождение AA (Green Book 9.3.3, 9.4.5.2): `handle_release` (метод
+  `LogicalDevice` в `release_service.rs`); при ciphered AA с `glo-initiateRequest` в
+  RLRQ расшифровывает его и зеркалит `glo-initiateResponse` в RLRE (свежий server
+  IC, server Sys-T); если проверить нельзя — RLRQ молча отбрасывается (AA остаётся
+  `Associated`, plain RLRE не отправляется). RLRQ с `user-information` на **plain**
+  AA тоже отбрасывается: по 9.3.3 `Proposed_xDLMS_Context` допустим только для
+  ciphered AA.
 - HLS 4-pass (pass 1/2 в AARQ/AARE): CtoS/StoC в authentication-value,
   сертификат в `calling-AE-qualifier`; скретч `HlsHandshake` + `CallingAeQualifier`;
   pass 3/4 через ACTION `reply_to_HLS_authentication` — follow-up.
@@ -789,27 +898,50 @@ pub trait Nvm: Send + Sync {
   Green Book Table 43. Configurator переведён на mechanism 5. До подключения
   4-pass handshake неподдерживаемые HLS-механизмы **fail-closed**
   (`authentication-failure`), а не принимаются молча.
-- Провижининг ключей: `SecurityKeys` (`KEK`/`GUEK`/`GBEK`/`GAK`) в RAM `LogicalDevice`;
-  метод Security setup `key_transfer` (v1, method 2) — AES-128 key wrap
+- Провижининг ключей и несколько Security setup: один RAM-слот
+  (`SecuritySetupState`: ключи + GUEK IC) на каждый объект `ClassId::SecuritySetup`
+  каталога (до `MAX_SECURITY_SETUPS`, debug-guard на уникальность `e` и форму
+  OBIS `0-0-43-0-e-255`). `security_setup_reference` (attr 9) выбирает слот;
+  `Invocation counter` `0-b-43-1-e-255` резолвится в свой слот по `e`; без
+  Security setup объекта — device-wide слот по умолчанию. Метод Security setup
+  `key_transfer` (v1, method 2) — AES-128 key wrap
   (RFC 3394), атомарная фиксация (при ошибке ключи не меняются), запись только
-  через `security_setup_reference` текущей ассоциации, `key_id` 0/1/2/3 —
-  меняются все четыре ключа, включая сам `KEK`. Ключи пока RAM-only: TODO —
-  сохранять в NVM после успешного `key_transfer` и восстанавливать при старте
-  через `set_security_keys` (плюс набор на каждый Security setup); без фичи
-  `hls-gmac` метод отвечает `object-unavailable`. `METHODS` теперь 4 записи,
-  `METHOD_COUNT` — для `merge_methods`.
+  в слот, на который ссылается текущая ассоциация; `key_id` 0/1/2/3 —
+  меняются все четыре ключа, включая сам `KEK`; GUEK/GAK, совпадающие с другим
+  setup, отвергаются (`read-write-denied`) — иначе коллизия IV-счётчиков. Ключи
+  персистятся per-slot (`set_nvm_keys` + `save/load_security_keys`) после
+  `key_transfer`/`set_security_keys`; без фичи `hls-gmac` метод отвечает
+  `object-unavailable`. `METHODS` теперь 5 записей (под `hls-gmac`), `METHOD_COUNT` — для
+  `merge_methods`.
+- `security_activate` (Security setup method 1): `security_policy` (attr 2) —
+  `Persistent` RAM-слот 1, инициализируется в `init_mutable_defaults`; атрибут
+  read-only (`SHARED_READ`), менять может только метод. Метод (configurator,
+  аутентифицированный, только для setup, на который ссылается текущая AA)
+  принимает `enum` (`structure { enum }` тоже), биты 0/1 = 0, и требует
+  **усиления**: `new ⊇ current` (нельзя снять защиту). Изменение помечается dirty
+  и персистится обычным flush; применяется к следующему AARQ
+  (`check_initiate_protection`).
+- Защита памяти (фича `wipe-rx`, по умолчанию выключена): `Session::clear_rx`
+  зануляет `rx[..pos]` volatile-записью (`secure_wipe`) до сброса курсора, а
+  `Drop for Session` добивает неочищенные байты на error-путях — расшифрованный
+  plaintext ciphering-APDU и LLS-секреты не остаются в RAM.
 - HLS GMAC 4-pass (mechanism 5): pass 1 (AARQ: CtoS + client Sys-T) →
   pass 2 (AARE: accepted + `authentication-required` 0x0E + mechanism 5 +
   ACSE bit 0 + server Sys-T + StoC + InitiateResponse) → состояние
   `Associating`, разрешён только ACTION `reply_to_HLS_authentication`;
-  pass 3 проверяет `f(StoC)` (AAD `SC || AK || StoC`, IV `Sys-T || IC`),
+  pass 3 проверяет `f(StoC)` (AAD `SC || AK || StoC`, IV `Sys-T || IC`) и IC
+  клиента по снимку нижней границы на старте handshake (9.2.3.3.7.3: `IC <
+  snapshot` и `IC == u32::MAX` отклоняются; после успеха `glo_client_ic =
+  max(glo_client_ic, IC + 1)` с персистом — защищённый кадр успевает сдвинуть
+  `glo_client_ic` до проверки внутреннего `f(StoC)`),
   pass 4 возвращает `f(CtoS)` в return-параметрах → `Associated`. Ошибка
-  проверки `f(StoC)` → `Action-Result = read-write-denied` и AA сбрасывается в
+  проверки `f(StoC)`/IC → `Action-Result = read-write-denied` и AA сбрасывается в
   `Idle` (per Green Book 9.2.2.2.2.4).
   Server IC — RAM (`TODO`: персистентность, иначе после ребута повтор IV с тем же
-  EK — катастрофа для GCM). StoC — xorshift (`TODO`: CSPRNG, Green Book
-  9.2.3.5); сид — `LogicalDevice::set_entropy`. Параметры демо-сервера и формулы —
-  `doc/hls_gmac.md`.
+  EK — катастрофа для GCM). `StoC` — из криптостойкого источника
+  `Pools::set_rng(fn(&mut [u8]) -> bool)` (Green Book 9.2.3.5): PC — OS-энтропия,
+  embedded — TRNG; без источника HLS отклоняется fail-closed. Параметры
+  демо-сервера и формулы — `doc/hls_gmac.md`.
 - Фича-gating полей `AARQapdu`: `calling_ae_qualifier` ← ecdsa,
   `calling_ae_invocation_id` ← `association_ln_v2`.
 

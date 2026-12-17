@@ -7,8 +7,10 @@
 use cosempdu::apdu::ActionResult;
 use cosempdu::axdr::get_length;
 use cosempdu::buffer::Reader;
+use cosempdu::data::Data;
 use cosempdu::stream::StreamDecoder;
 use dlms1::ic::association_ln::ATTR_SECRET;
+use dlms1::ic::security_setup::ATTR_SECURITY_POLICY;
 
 #[cfg(feature = "hls-gmac")]
 use crate::crypto::{aes128_unwrap, Aes128};
@@ -66,6 +68,73 @@ pub(crate) fn action_result(outcome: &ActionOutcome) -> ActionResult {
 }
 
 impl<const N: usize> LogicalDevice<N> {
+    /// Security setup method 1 `security_activate`: strengthen the association's
+    /// `security_policy` (Blue Book 6.2.36).
+    ///
+    /// `data ::= enum` (same bits as the `security_policy` attribute). Protection
+    /// kinds may only be **added**, never removed: the requested value must be a
+    /// superset of the current one, otherwise the invocation fails. Reserved bits
+    /// 0/1 must be 0. The new policy applies on a successful confirmation.
+    pub(crate) fn security_activate(
+        &mut self,
+        settings: &Settings,
+        index: u16,
+        params: Option<Reader<'_>>,
+    ) -> ActionOutcome {
+        // Only the Security setup referenced by the current association.
+        if settings.assoc_idx == u8::MAX {
+            return Err(ActionResult::ScopeOfAccessViolated);
+        }
+        let target = self.objects[index as usize].obis();
+        if self.security_setup_reference(settings.assoc_idx) != Some(target) {
+            return Err(ActionResult::ScopeOfAccessViolated);
+        }
+
+        // Decode `enum` (tag 0x16) + value; `structure { enum }` is unwrapped.
+        let raw = params.ok_or(ActionResult::TypeUnmatched)?.remaining_bytes();
+        let raw = single_parameter(raw)?;
+        let mut r = Reader::new(raw);
+        if r.get_u8().map_err(|_| ActionResult::TypeUnmatched)? != 0x16 {
+            return Err(ActionResult::TypeUnmatched);
+        }
+        let requested = r.get_u8().map_err(|_| ActionResult::TypeUnmatched)?;
+        // Bits 0 and 1 are unused and shall be 0 (Blue Book 6.2.36).
+        if requested & 0b11 != 0 {
+            return Err(ActionResult::TypeUnmatched);
+        }
+
+        let desc = self
+            .attr(index, ATTR_SECURITY_POLICY)
+            .ok_or(ActionResult::ObjectUndefined)?;
+        let RomKind::Persistent(slot) = desc.kind else {
+            return Err(ActionResult::HardwareFault);
+        };
+        let current = self
+            .mutable
+            .get(slot as usize)
+            .and_then(|c| c.as_deref())
+            .and_then(|codec| codec.enum_value())
+            .ok_or(ActionResult::HardwareFault)?;
+
+        // Strengthening only: every currently required protection must stay.
+        if current & !requested != 0 {
+            return Err(ActionResult::ReadWriteDenied);
+        }
+
+        if requested != current {
+            let codec = self
+                .mutable
+                .get_mut(slot as usize)
+                .and_then(|c| c.as_deref_mut())
+                .ok_or(ActionResult::HardwareFault)?;
+            codec
+                .assign(&Data::Enum(requested))
+                .map_err(|_| ActionResult::HardwareFault)?;
+            self.mark_persistent_dirty(slot);
+        }
+        Ok(None)
+    }
+
     /// Association LN method 2 `change_HLS_secret`: set the association's
     /// `secret` (attr 7).
     ///
@@ -98,8 +167,10 @@ impl<const N: usize> LogicalDevice<N> {
 
         // Write the value straight into the attribute slot: the method is the
         // write path for `secret` (the attribute itself is read-only).
-        let codec = self.mutable[slot as usize]
-            .as_deref_mut()
+        let codec = self
+            .mutable
+            .get_mut(slot as usize)
+            .and_then(|c| c.as_deref_mut())
             .ok_or(ActionResult::HardwareFault)?;
         let sink = codec.stream_sink().ok_or(ActionResult::HardwareFault)?;
         let mut decoder = StreamDecoder::new(sink);
@@ -107,6 +178,9 @@ impl<const N: usize> LogicalDevice<N> {
             .push(value)
             .and_then(|()| decoder.finish())
             .map_err(|_| ActionResult::TypeUnmatched)?;
+        // The method writes a `Persistent` attribute directly (not via `stream_set`):
+        // flag the slot for the next batched NVM flush.
+        self.mark_persistent_dirty(slot);
         Ok(None)
     }
 
@@ -153,6 +227,11 @@ impl<const N: usize> LogicalDevice<N> {
         if self.security_setup_reference(settings.assoc_idx) != Some(target) {
             return Err(ActionResult::ScopeOfAccessViolated);
         }
+        // Operate only on the slot provisioned for the referenced object; an
+        // unprovisioned (custom) Security setup is rejected fail-closed.
+        let Some(setup_slot) = self.security.resolve(&target) else {
+            return Err(ActionResult::ScopeOfAccessViolated);
+        };
 
         let raw = params.ok_or(ActionResult::TypeUnmatched)?.remaining_bytes();
         let raw = single_parameter(raw)?;
@@ -166,8 +245,8 @@ impl<const N: usize> LogicalDevice<N> {
 
         // Stage into a copy; unwrap with the *current* KEK (even if the
         // master key itself is being replaced).
-        let mut next = self.security_keys;
-        let kek = Aes128::new(&self.security_keys.kek);
+        let mut next = self.security.get(setup_slot).keys;
+        let kek = Aes128::new(&self.security.get(setup_slot).keys.kek);
 
         for _ in 0..count {
             // structure { key_id, key_wrapped }.
@@ -192,9 +271,9 @@ impl<const N: usize> LogicalDevice<N> {
             // 16-byte keys only (suites 0/1); a 32-byte unwrap means suite 2,
             // which needs AES-256 — unsupported.
             let mut key = [0u8; 16];
-            match aes128_unwrap(&kek, wrapped, &mut key) {
-                Some(16) => {}
-                _ => return Err(ActionResult::ReadWriteDenied),
+            if aes128_unwrap(&kek, wrapped, &mut key) != Some(16) {
+                crate::wipe::secure_wipe(&mut key);
+                return Err(ActionResult::ReadWriteDenied);
             }
 
             match key_id {
@@ -202,25 +281,48 @@ impl<const N: usize> LogicalDevice<N> {
                 1 => next.gbek = key,
                 2 => next.gak = key,
                 3 => next.kek = key,
-                _ => return Err(ActionResult::TypeUnmatched),
+                _ => {
+                    crate::wipe::secure_wipe(&mut key);
+                    return Err(ActionResult::TypeUnmatched);
+                }
             }
+            crate::wipe::secure_wipe(&mut key);
+        }
+
+        // Sharing GUEK/GAK between Security setups would collide their IV
+        // counters (one counter per key, 9.2.3.3.7.3): fail closed.
+        if self.security.has_conflicting_guek(setup_slot, &next) {
+            return Err(ActionResult::ReadWriteDenied);
         }
 
         // A new key starts a new invocation-counter sequence on both ends
         // (Green Book 9.2.3.3.7.3). GUEK is the EK and GAK is part of the AAD of
         // every glo-ciphered APDU, so changing either invalidates the old counter.
         #[cfg(feature = "hls-gmac")]
-        let glo_rekeyed =
-            next.guek != self.security_keys.guek || next.gak != self.security_keys.gak;
-        self.security_keys = next;
+        let glo_rekeyed = {
+            let slot = self.security.get_mut(setup_slot);
+            let rekeyed = next.guek != slot.keys.guek || next.gak != slot.keys.gak;
+            slot.keys = next;
+            if rekeyed {
+                slot.glo_client_ic = 0;
+                slot.glo_server_ic = 0;
+                slot.glo_server_reserved = 0;
+            }
+            rekeyed
+        };
+        #[cfg(not(feature = "hls-gmac"))]
+        {
+            self.security.get_mut(setup_slot).keys = next;
+        }
+        #[cfg(feature = "hls-gmac")]
+        self.save_security_keys(setup_slot);
         #[cfg(feature = "hls-gmac")]
         if glo_rekeyed {
-            self.client_glo_ic = 0;
-            self.server_glo_ic = 0;
-            self.save_invocation_counters();
+            let _ = self.save_invocation_counters(setup_slot);
         }
-        // TODO(NVM): persist `self.security_keys` after this successful atomic
-        // commit so the keys survive a reboot (restore via `set_security_keys`).
+        // The new keys are committed in RAM; NVM persistence is best effort
+        // (keys first, then the reset counters). Wipe the staged copy.
+        next.wipe();
         Ok(None)
     }
 
@@ -235,7 +337,8 @@ impl<const N: usize> LogicalDevice<N> {
         if settings.dedicated_slot == crate::NO_SLOT {
             #[cfg(any(feature = "tcp", feature = "ble"))]
             {
-                self.guek_owner = None;
+                let slot = self.security_slot(settings.assoc_idx);
+                self.security.set_guek_owner(slot, None);
             }
         } else {
             dedicated.free(settings.dedicated_slot);
@@ -275,15 +378,20 @@ impl<const N: usize> LogicalDevice<N> {
         // Only the current association, only while the HLS handshake is pending.
         if settings.assoc_idx == u8::MAX
             || u16::from(settings.assoc_idx) != index
-            || settings.state != crate::AssociationState::Associating
+            || settings.state.assoc() != crate::AssociationState::Associating
         {
             return Err(ActionResult::ScopeOfAccessViolated);
         }
-        let (mechanism, stoc, ctos) = {
+        let (mechanism, stoc, ctos, client_ic) = {
             let Some(handshake) = pools.hls.state(settings) else {
                 return Err(ActionResult::ScopeOfAccessViolated);
             };
-            (handshake.mechanism, handshake.stoc, handshake.ctos)
+            (
+                handshake.mechanism,
+                handshake.stoc,
+                handshake.ctos,
+                handshake.client_ic,
+            )
         };
         if mechanism != cosempdu::acse::MechanismName::HighLevelSecurityGmac as u8
             || stoc.is_empty()
@@ -324,7 +432,22 @@ impl<const N: usize> LogicalDevice<N> {
             return Err(ActionResult::ReadWriteDenied);
         }
 
-        let keys = self.security_keys;
+        // IC verification of the GUEK decryption function (Green Book
+        // 9.2.3.3.7.3): the challenge GMAC uses `IV = Sys-T || IC` with the same
+        // GUEK as `glo-*` APDUs, so the counter must be monotonic. The check is
+        // against the value at handshake start: when the challenge arrives inside
+        // a protected frame, the frame's IC is verified (and `client_glo_ic`
+        // advanced) *before* the inner `f(StoC)` is processed. `u32::MAX` cannot
+        // advance without wrapping the lowest acceptable value.
+        if ic < client_ic || ic == u32::MAX {
+            pools.hls.clear(settings);
+            self.drop_hls_security(settings, &mut pools.dedicated);
+            settings.state.set_assoc(crate::AssociationState::Idle);
+            return Err(ActionResult::ReadWriteDenied);
+        }
+
+        let slot = self.security_slot(settings.assoc_idx);
+        let keys = self.security.get(slot).keys;
         let aes = Aes128::new(&keys.guek);
         let expected = match hls_gmac_tag(&aes, &keys.gak, &client_title, sc, ic, stoc.as_slice()) {
             Some(tag) => tag,
@@ -335,18 +458,27 @@ impl<const N: usize> LogicalDevice<N> {
             // (HLS without a dedicated key) or the dedicated-key state.
             pools.hls.clear(settings);
             self.drop_hls_security(settings, &mut pools.dedicated);
-            settings.state = crate::AssociationState::Idle;
+            settings.state.set_assoc(crate::AssociationState::Idle);
             return Err(ActionResult::ReadWriteDenied);
         }
+
+        // The client's IC is consumed: lift the lowest acceptable value
+        // (9.2.3.3.7.3). The protecting frame may already have advanced it
+        // further, so keep the maximum. `ic != u32::MAX` is guaranteed above.
+        {
+            let state = self.security.get_mut(slot);
+            state.glo_client_ic = state.glo_client_ic.max(ic + 1);
+        }
+        // The write is batched with the server IC reservation.
 
         // Pass 4: f(CtoS) with the server system title and a fresh server IC.
         let server_title = self.server_system_title_bytes();
         // Exhausted server IC: encryption must fail (Green Book 9.2.3.3.7.3) —
         // drop the AA like any other pass-4 failure.
-        let Some(ic_server) = self.next_glo_ic() else {
+        let Some(ic_server) = self.next_glo_ic(slot) else {
             pools.hls.clear(settings);
             self.drop_hls_security(settings, &mut pools.dedicated);
-            settings.state = crate::AssociationState::Idle;
+            settings.state.set_assoc(crate::AssociationState::Idle);
             return Err(ActionResult::HardwareFault);
         };
         let mut f_out = [0u8; HLS_GMAC_F_LEN];
@@ -361,12 +493,14 @@ impl<const N: usize> LogicalDevice<N> {
         ) {
             pools.hls.clear(settings);
             self.drop_hls_security(settings, &mut pools.dedicated);
-            settings.state = crate::AssociationState::Idle;
+            settings.state.set_assoc(crate::AssociationState::Idle);
             return Err(ActionResult::HardwareFault);
         }
 
         pools.hls.clear(settings);
-        settings.state = crate::AssociationState::Associated;
+        settings
+            .state
+            .set_assoc(crate::AssociationState::Associated);
         let mut ret = ActionReturn {
             buf: [0u8; ACTION_RETURN_MAX],
             len: HLS_GMAC_F_LEN,

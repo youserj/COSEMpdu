@@ -1,6 +1,8 @@
 //! Asynchronous transport channels (no_alloc).
 //!
 //! A channel moves a complete WPDU between the physical medium and the [`Session`] buffers.
+//! A [`Channel`] is obtained either from a [`Listener`] (incoming connection) or
+//! from a [`Connector`] (server-initiated outgoing connection).
 //! Uses native `async fn in trait` (no `async-trait` crate, no
 //! `alloc`) — static dispatch via generics.
 
@@ -34,4 +36,27 @@ pub trait Listener {
 
     /// Accept one incoming connection and return its channel.
     async fn accept(&mut self) -> Result<Self::Channel, Error>;
+}
+
+/// Asynchronous connector for a server-initiated (reverse) connection.
+///
+/// Mirrors [`Listener`]: `Listener::accept` returns a [`Channel`] for an
+/// incoming connection, `Connector::connect` — for an outgoing one.
+///
+/// Green Book Ed. 10, 4.8 / Figure 6: the generic communication profile
+/// includes the `TCP connection manager` and the `media specific connection
+/// manager`. The server core stays transport-agnostic: a `Push setup` object
+/// provides the destination (`ip:port`), and a transport implementation (e.g.
+/// `tcp-channel::TcpConnector`) opens the connection and returns a
+/// [`Channel`].
+#[cfg(feature = "connection-manager")]
+#[allow(async_fn_in_trait)]
+pub trait Connector {
+    type Channel: Channel<Frame = crate::transport::Wrapper>;
+
+    /// Open a connection to the resolved Push setup destination.
+    async fn connect(
+        &mut self,
+        destination: &crate::ConnectionDestination,
+    ) -> Result<Self::Channel, Error>;
 }

@@ -56,7 +56,7 @@ pub enum Media {
 ///
 /// [`TransportRef::Unbound`] — the session was created but is not yet attached to
 /// a server (a shared physical input serves several servers; see
-/// [`crate::LogicalDevice::attach`]).
+/// [`crate::ConnectionManager::attach`]).
 #[cfg(any(feature = "optical", feature = "tcp", feature = "ble"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportRef {
@@ -316,6 +316,158 @@ impl<const N: usize> WrapperPool<N> {
     pub fn free(&mut self) {
         if self.used > 0 {
             self.used -= 1;
+        }
+    }
+}
+
+/// Media-level connection manager of one physical device.
+///
+/// Green Book Ed. 10, 4.8 / Figure 6: the generic communication profile
+/// includes the media connection managers; they belong to the physical device
+/// (shared by all [`crate::LogicalDevice`]s), not to an individual server AP.
+///
+/// It owns the per-media connection slot pools and the HDLC address of the
+/// optical port. A [`crate::Session`] still carries its own `TransportRef`
+/// (wPort pair / HDLC frame counters) for the lifetime of the connection.
+///
+/// `N` — maximum number of concurrent transport connections of the physical
+/// device.
+pub struct ConnectionManager<const N: usize = 3> {
+    #[cfg(feature = "optical")]
+    optical: HdlcPool<N>,
+    #[cfg(feature = "tcp")]
+    tcp: WrapperPool<N>,
+    #[cfg(feature = "ble")]
+    ble: WrapperPool<N>,
+}
+
+impl<const N: usize> Default for ConnectionManager<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> ConnectionManager<N> {
+    /// Create a connection manager with no active connections.
+    pub const fn new() -> Self {
+        Self {
+            #[cfg(feature = "optical")]
+            optical: HdlcPool::new(0),
+            #[cfg(feature = "tcp")]
+            tcp: WrapperPool::new(),
+            #[cfg(feature = "ble")]
+            ble: WrapperPool::new(),
+        }
+    }
+
+    /// Set the physical device's own HDLC address (optical port).
+    #[cfg(feature = "optical")]
+    pub fn set_hdlc_address(&mut self, address: u16) {
+        self.optical.set_address(address);
+    }
+
+    /// The physical device's own HDLC address (optical port).
+    #[cfg(feature = "optical")]
+    pub fn hdlc_address(&self) -> u16 {
+        self.optical.address()
+    }
+
+    /// Create a session for a new connection and attach it to the logical
+    /// device owning `server_sap`: takes a media transport slot and returns a
+    /// [`crate::Session`].
+    #[cfg(any(feature = "optical", feature = "tcp", feature = "ble"))]
+    pub fn on_connect<const A: usize>(
+        &mut self,
+        server_sap: u16,
+        media: crate::Media,
+    ) -> core::result::Result<crate::Session<A>, crate::Error> {
+        let mut session = crate::Session::new(media, TransportRef::Unbound);
+        let dest = match media {
+            #[cfg(feature = "optical")]
+            crate::Media::Optical => self.optical.address(),
+            #[cfg(any(feature = "tcp", feature = "ble"))]
+            _ => server_sap,
+        };
+        self.attach(&mut session, server_sap, dest, 0)?;
+        Ok(session)
+    }
+
+    /// Attach an unbound [`crate::Session`] to the logical device owning
+    /// `server_sap` (B2: after routing the first WPDU by destination wPort /
+    /// HDLC address).
+    ///
+    /// `dest` — the frame's destination address (the server's wPort for the
+    /// wrapper, the device's HDLC address for the optical port); `client` —
+    /// the client wPort (wrapper only, unused for HDLC).
+    ///
+    /// Validates the address, takes one media slot, fills
+    /// [`crate::Session::transport_ref`] and sets [`crate::Session::server_sap`].
+    ///
+    /// Errors: [`crate::Error::ForeignAddress`] — the frame is not ours;
+    /// [`crate::Error::NoSlot`] — the connection limit is reached;
+    /// [`crate::Error::AlreadyBound`] — the session belongs to another server.
+    #[cfg(any(feature = "optical", feature = "tcp", feature = "ble"))]
+    pub fn attach<const A: usize>(
+        &mut self,
+        session: &mut crate::Session<A>,
+        server_sap: u16,
+        dest: u16,
+        client: u16,
+    ) -> core::result::Result<(), crate::Error> {
+        #[cfg(feature = "optical")]
+        let _ = client;
+        if session.is_bound() {
+            return if session.server_sap() == server_sap {
+                Ok(())
+            } else {
+                Err(crate::Error::AlreadyBound)
+            };
+        }
+        let transport_ref = match session.media() {
+            #[cfg(feature = "optical")]
+            crate::Media::Optical => {
+                if dest != self.optical.address() {
+                    return Err(crate::Error::ForeignAddress);
+                }
+                self.optical.alloc().ok_or(crate::Error::NoSlot)?;
+                TransportRef::Hdlc(HdlcState::new(self.optical.address()))
+            }
+            #[cfg(feature = "tcp")]
+            crate::Media::Tcp => {
+                if dest != server_sap {
+                    return Err(crate::Error::ForeignAddress);
+                }
+                self.tcp.alloc().ok_or(crate::Error::NoSlot)?;
+                TransportRef::Wrapper(Wrapper::new(server_sap, client))
+            }
+            #[cfg(feature = "ble")]
+            crate::Media::Ble => {
+                if dest != server_sap {
+                    return Err(crate::Error::ForeignAddress);
+                }
+                self.ble.alloc().ok_or(crate::Error::NoSlot)?;
+                TransportRef::Wrapper(Wrapper::new(server_sap, client))
+            }
+        };
+        session.transport_ref = transport_ref;
+        session.server_sap = server_sap;
+        Ok(())
+    }
+
+    /// Release the media slot taken by a bound session. A no-op for an unbound
+    /// session.
+    #[cfg(any(feature = "optical", feature = "tcp", feature = "ble"))]
+    pub fn release<const A: usize>(&mut self, session: &crate::Session<A>) {
+        if !session.is_bound() {
+            return;
+        }
+        match session.media() {
+            #[cfg(feature = "optical")]
+            crate::Media::Optical => self.optical.free(),
+            #[cfg(feature = "tcp")]
+            crate::Media::Tcp => self.tcp.free(),
+            #[cfg(feature = "ble")]
+            crate::Media::Ble => self.ble.free(),
         }
     }
 }

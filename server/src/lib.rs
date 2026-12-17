@@ -9,8 +9,9 @@
 //!
 //! Connections are served by [`Session`] — a value with `rx`/`tx` buffers that
 //! belongs to the caller (the connection task or [`LogicalDevice::serve`]), not
-//! to the server. So channel I/O does not require `&mut LogicalDevice`: [`LogicalDevice::on_connect`]
-//! returns a `Session`, and [`LogicalDevice::process_request`] processes an
+//! to the server. So channel I/O does not require `&mut LogicalDevice`: a
+//! `Session` is obtained from the device-level [`ConnectionManager`], and
+//! [`LogicalDevice::process_request`] processes an
 //! already-read WPDU from `session.rx`.
 
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -35,8 +36,8 @@ use cosempdu::apdu::{
 use cosempdu::axdr::put_length;
 #[cfg(any(feature = "tcp", feature = "ble"))]
 use cosempdu::buffer::ArrayBuffer;
-use cosempdu::buffer::ByteBuffer;
-use cosempdu::data::{Codec, Data};
+use cosempdu::buffer::{ByteBuffer, Reader};
+use cosempdu::data::{Arena, Codec, Data};
 use cosempdu::stream::{StreamDecoder, StreamSink};
 use dlms1::ic::association_ln::{
     write_object_list as encode_object_list, AssociationStatus, ObjectListElementInfo,
@@ -50,9 +51,11 @@ use dlms1::ic::association_ln::{
 };
 #[cfg(all(any(feature = "tcp", feature = "ble"), feature = "hls-gmac"))]
 use dlms1::ic::security_setup::{security_policy as security_policy_bits, ATTR_SECURITY_POLICY};
-use dlms1::ic::security_setup::{ATTR_CLIENT_SYSTEM_TITLE, ATTR_SERVER_SYSTEM_TITLE};
+use dlms1::ic::security_setup::{
+    ATTR_CLIENT_SYSTEM_TITLE, ATTR_SECURITY_SUITE, ATTR_SERVER_SYSTEM_TITLE,
+};
 #[cfg(any(feature = "tcp", feature = "ble"))]
-use dlms1::ic::security_setup::{ATTR_SECURITY_SUITE, METHOD_KEY_TRANSFER};
+use dlms1::ic::security_setup::{METHOD_KEY_TRANSFER, METHOD_SECURITY_ACTIVATE};
 #[cfg(feature = "hls-gmac")]
 use dlms1::ic::SecuritySetup;
 #[cfg(any(feature = "tcp", feature = "ble"))]
@@ -90,23 +93,36 @@ use cosempdu::apdu::{
 #[cfg(any(feature = "tcp", feature = "ble"))]
 use cosempdu::ber::with_content;
 #[cfg(any(feature = "tcp", feature = "ble"))]
-use cosempdu::buffer::{Reader, WriteBuf};
+use cosempdu::buffer::WriteBuf;
 #[cfg(any(feature = "tcp", feature = "ble"))]
 use cosempdu::x680::{Class, Tag, UniversalTag};
 
 mod channel;
+#[cfg(any(feature = "tcp", feature = "ble"))]
+mod ciphered_initiate;
+#[cfg(feature = "connection-manager")]
+mod connection_manager;
 #[cfg(feature = "hls-gmac")]
 mod crypto;
 #[cfg(any(feature = "tcp", feature = "ble"))]
 mod dispatcher;
+#[cfg(feature = "gateway-protocol")]
+pub mod gateway_protocol;
 #[cfg(any(feature = "tcp", feature = "ble"))]
 mod methods;
 mod once;
+#[cfg(any(feature = "tcp", feature = "ble"))]
+mod open_service;
+#[cfg(any(feature = "tcp", feature = "ble"))]
+mod release_service;
 mod session;
 mod transport;
+mod wipe;
 
 pub use once::OnceCell;
-pub use session::{AssociationState, DedicatedKey, DedicatedKeyState, GetBlock, Settings, NO_SLOT};
+pub use session::{
+    AssociationState, DedicatedKey, DedicatedKeyState, GetBlock, Settings, State, NO_SLOT,
+};
 
 #[cfg(any(feature = "ecdsa_p256", feature = "ecdsa_p384"))]
 pub use session::CallingAeQualifier;
@@ -117,6 +133,7 @@ pub use session::{
     Associations, Session, ASSOC_SLOTS, DEFAULT_MAX_PDU, NO_SERVER_SAP, RX_BUF, TX_BUF,
 };
 
+pub use transport::ConnectionManager;
 #[cfg(any(feature = "optical", feature = "tcp", feature = "ble"))]
 pub use transport::{Media, TransportRef, MAX_APDU, TRANSPORT_OVERHEAD};
 
@@ -132,8 +149,16 @@ pub use transport::{Wrapper, WrapperPool, WRAPPER_VERSION};
 #[cfg(any(feature = "tcp", feature = "ble"))]
 pub use dispatcher::Dispatcher;
 
+#[cfg(feature = "connection-manager")]
+pub use channel::Connector;
 #[cfg(any(feature = "optical", feature = "tcp", feature = "ble"))]
 pub use channel::{Channel, Listener};
+#[cfg(feature = "connection-manager")]
+pub use connection_manager::{
+    ConnectionDestination, PushSetupConfig, PushSetupError, DEFAULT_PUSH_CLIENT_SAP,
+};
+#[cfg(feature = "connection-manager")]
+pub use dlms1::ic::{PushSetup, SendDestinationAndMethod};
 
 /// Manufacturer ID (3 octets).
 pub const MAN_ID: [u8; 3] = *b"KPZ";
@@ -161,6 +186,180 @@ pub mod client_sap {
     pub const CONFIGURATOR: u8 = 0x30;
 }
 
+/// Conformance flags supported by this build (the server side of the
+/// negotiation with the client's `proposed-conformance`, Green Book 9.4.6.1,
+/// Table 77).
+///
+/// A bit is set only when the server implements the corresponding
+/// service/option. `general_protection` here reflects the **build capability**;
+/// [`offered_conformance`] additionally gates it on the AA ciphering.
+const SERVER_CONFORMANCE_BITS: ConformanceBits = ConformanceBits {
+    // `general-glo` / `general-ded` ciphering (Green Book 9.2.7.2.4.7).
+    general_protection: cfg!(feature = "hls-gmac"),
+    // TODO(gbt, low priority): general block transfer (Green Book 9.4.6.13)
+    // as an optional `gbt` Cargo feature; then this bit becomes
+    // `cfg!(feature = "gbt")`. GBT is block-oriented, so it does NOT require a
+    // 64 KiB buffer: one block fits `rx`/`tx`, the procedure state is a window
+    // + BN/BNA (Table 88), and the reassembled APDU is capped by a configurable
+    // `GBT_MAX_APDU`, not by the u16 maximum. Start with outgoing GET responses
+    // (windowed encoders already exist). For ciphered AAs either add streaming
+    // AES-GCM (protection is applied to the whole APDU before fragmentation) or
+    // keep GBT off. Current mechanism: service-specific bit 11, see
+    // `doc/block_transfer.md`.
+    general_block_transfer: false,
+    // SN-referencing only.
+    read: false,
+    write: false,
+    unconfirmed_write: false,
+    // Not implemented.
+    delta_value_encoding: false,
+    attribute0_supported_with_set: false,
+    priority_mgmt_supported: false,
+    // `logical_name` (attribute 0) is readable for every visible object.
+    attribute0_supported_with_get: true,
+    // `Get-Response-With-Datablock` / `Get-Request-Next` (Cargo feature).
+    block_transfer_with_get_or_read: cfg!(feature = "block_transfer_with_get_or_read"),
+    // SET/ACTION block transfer and list/multiple-reference requests are not
+    // implemented (`RequestError::NotSupported`), so they are not advertised.
+    block_transfer_with_set_or_write: false,
+    block_transfer_with_action: false,
+    multiple_references: false,
+    information_report: false,
+    data_notification: false,
+    access: false,
+    parameterized_access: false,
+    get: true,
+    set: true,
+    selective_access: false,
+    event_notification: false,
+    action: true,
+};
+
+/// The server's supported conformance block (compile-time capabilities).
+///
+/// Reported in `xDLMS_context_info` (attr 5) of a **non-active** Association LN
+/// association: Blue Book 5.4.5 defines `conformance` as "supported by the
+/// server". An active AA reports its negotiated [`Settings::conformance`]
+/// instead.
+pub const SERVER_CONFORMANCE: Conformance = Conformance::from_bits(SERVER_CONFORMANCE_BITS);
+
+/// Conformance offered to a concrete AA during its establishment (AARQ): the
+/// build capabilities intersected with what the AA can actually use.
+///
+/// `general_protection` is advertised only on a ciphered AA. A negotiated
+/// conformance is fixed for the lifetime of the AA (Green Book 9.1.4.7), so this
+/// value must not depend on mutable runtime state.
+pub fn offered_conformance(conformances: &Conformances, settings: &Settings) -> Conformance {
+    let level = ClientLevel::from_sap(settings.client_sap).unwrap_or(ClientLevel::Public);
+    let table = conformances.get(level, settings.state.authenticated());
+    // Intersect the derived table with the build capabilities, gating
+    // `general_protection` on the AA ciphering (the only runtime-dependent bit).
+    let mut bits = SERVER_CONFORMANCE_BITS;
+    bits.general_protection &= settings.is_ciphered();
+    Conformance::from_bits(bits).intersection(table)
+}
+
+/// Per-AA conformance derived from the attribute/method registry.
+///
+/// Two per-level rows: `unauthenticated` and `authenticated`; each entry is the
+/// full [`Conformance`] the AA can actually use (from `Access`/`MethodAccess`).
+/// Computed by [`offered_conformance_table`] (compile-time capable) and stored in
+/// [`LogicalDevice`], so AARQ negotiation only indexes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conformances {
+    /// AA did not request authentication (sender-acse-requirements bit 0 = 0).
+    unauthenticated: [Conformance; ClientLevel::COUNT],
+    /// AA requested authentication (sender-acse-requirements bit 0 = 1).
+    authenticated: [Conformance; ClientLevel::COUNT],
+}
+
+impl Conformances {
+    /// No services (any level/authentication).
+    pub const NONE: Self = Self {
+        unauthenticated: [Conformance([0; 3]); ClientLevel::COUNT],
+        authenticated: [Conformance([0; 3]); ClientLevel::COUNT],
+    };
+
+    /// All build capabilities for every level/authentication (no derivation).
+    pub const ALL: Self = Self {
+        unauthenticated: [SERVER_CONFORMANCE; ClientLevel::COUNT],
+        authenticated: [SERVER_CONFORMANCE; ClientLevel::COUNT],
+    };
+
+    /// Conformance of `(level, authenticated)`.
+    pub const fn get(self, level: ClientLevel, authenticated: bool) -> Conformance {
+        if authenticated {
+            self.authenticated[level.index()]
+        } else {
+            self.unauthenticated[level.index()]
+        }
+    }
+}
+
+/// Compute the per-AA [`Conformances`] from the resolved attribute and method
+/// registries (compile-time capable; called once when a [`LogicalDevice`] is
+/// built).
+///
+/// A service is offered only if the AA level (and authentication) can use it:
+/// `get` if some attribute is readable, `set` if some attribute is writable,
+/// `action` if some method is callable.
+pub const fn offered_conformance_table(attrs: &[AttrDesc], methods: &[MethodDesc]) -> Conformances {
+    Conformances {
+        unauthenticated: conformance_row(attrs, methods, false),
+        authenticated: conformance_row(attrs, methods, true),
+    }
+}
+
+/// One row of [`Conformances`]: the per-level conformance for a fixed
+/// authentication state.
+const fn conformance_row(
+    attrs: &[AttrDesc],
+    methods: &[MethodDesc],
+    authenticated: bool,
+) -> [Conformance; ClientLevel::COUNT] {
+    let mut row = [SERVER_CONFORMANCE; ClientLevel::COUNT];
+    let mut l = 0;
+    while l < ClientLevel::COUNT {
+        let level = ClientLevel::ALL[l];
+        let mut bits = SERVER_CONFORMANCE_BITS;
+        let mut has_get = false;
+        let mut has_set = false;
+        let mut has_action = false;
+        let mut i = 0;
+        while i < attrs.len() {
+            let access = attrs[i].access.get(level);
+            if access.can_read(authenticated) {
+                has_get = true;
+            }
+            if access.can_write(authenticated) {
+                has_set = true;
+            }
+            i += 1;
+        }
+        let mut m = 0;
+        while m < methods.len() {
+            if methods[m].access.get(level).can_call(authenticated) {
+                has_action = true;
+            }
+            m += 1;
+        }
+        bits.get &= has_get;
+        bits.set &= has_set;
+        bits.action &= has_action;
+        // Attribute 0 (`logical_name`) and block transfer need GET.
+        bits.attribute0_supported_with_get &= bits.get;
+        bits.attribute0_supported_with_set &= bits.set;
+        bits.block_transfer_with_get_or_read &= bits.get;
+        row[l] = Conformance::from_bits(bits);
+        l += 1;
+    }
+    row
+}
+
+/// Ensure [`offered_conformance_table`] stays `const`-evaluable (compile-time
+/// table construction).
+const _: Conformances = offered_conformance_table(&[], &[]);
+
 /// OBIS of the Association LN associations (public/reader/configurator): `0.0.40.0.n.255`.
 pub const ASSOC_LN_PUBLIC_OBIS: ObisCode = ObisCode::new(0, 0, 40, 0, 1, 255);
 pub const ASSOC_LN_READER_OBIS: ObisCode = ObisCode::new(0, 0, 40, 0, 2, 255);
@@ -176,12 +375,137 @@ pub const ASSOC_LN_BASE_OBIS: ObisCode = ObisCode::new(0, 0, 40, 0, 0, 255);
 /// The instance carries its `client_SAP`: `associated_partners_id` (attr 3) is
 /// computed from it ([`ComputedKind::AssociatedPartners`]), so no value is stored.
 pub static ASSOC_LN_BASE: AssociationLn = AssociationLn::new(ASSOC_LN_BASE_OBIS);
-pub static ASSOC_LN_PUBLIC: AssociationLn =
-    AssociationLn::with_client_sap(ASSOC_LN_PUBLIC_OBIS, client_sap::PUBLIC);
-pub static ASSOC_LN_READER: AssociationLn =
-    AssociationLn::with_client_sap(ASSOC_LN_READER_OBIS, client_sap::READER);
-pub static ASSOC_LN_CONFIGURATOR: AssociationLn =
-    AssociationLn::with_client_sap(ASSOC_LN_CONFIGURATOR_OBIS, client_sap::CONFIGURATOR);
+
+/// Application context of an association without ciphering (public/reader).
+const DEFAULT_APP_CONTEXT: ApplicationContextName = ApplicationContextName::LogicalNameNoCiphering;
+/// Application context of the default configurator association: ciphering when the
+/// crypto backend is compiled in (it references a Security setup, attr 9), else plain LN.
+const CONFIGURATOR_APP_CONTEXT: ApplicationContextName = if cfg!(feature = "hls-gmac") {
+    ApplicationContextName::LogicalNameCiphering
+} else {
+    ApplicationContextName::LogicalNameNoCiphering
+};
+
+pub static ASSOC_LN_PUBLIC: AssociationLn = AssociationLn::with_client_sap_context(
+    ASSOC_LN_PUBLIC_OBIS,
+    client_sap::PUBLIC,
+    DEFAULT_APP_CONTEXT,
+);
+pub static ASSOC_LN_READER: AssociationLn = AssociationLn::with_client_sap_context(
+    ASSOC_LN_READER_OBIS,
+    client_sap::READER,
+    DEFAULT_APP_CONTEXT,
+);
+pub static ASSOC_LN_CONFIGURATOR: AssociationLn = AssociationLn::with_client_sap_context(
+    ASSOC_LN_CONFIGURATOR_OBIS,
+    client_sap::CONFIGURATOR,
+    CONFIGURATOR_APP_CONTEXT,
+);
+
+/// Whether the attribute registry has `security_setup_reference` (attr 9) for `obis`.
+const fn has_security_setup_reference(attrs: &[AttrSpec], obis: ObisCode) -> bool {
+    let mut i = 0;
+    while i < attrs.len() {
+        if attrs[i].key.attribute_id == ATTR_SECURITY_SETUP_REFERENCE
+            && obis_eq(attrs[i].key.obis, obis)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether the attribute registry has `authentication_mechanism_name` (attr 6) for `obis`.
+const fn has_authentication_mechanism_name(attrs: &[AttrSpec], obis: ObisCode) -> bool {
+    let mut i = 0;
+    while i < attrs.len() {
+        if attrs[i].key.attribute_id == ATTR_AUTHENTICATION_MECHANISM_NAME
+            && obis_eq(attrs[i].key.obis, obis)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Every Association LN must expose `authentication_mechanism_name` (attr 6,
+/// mandatory in the IC — Blue Book 5.4.7): `process_aarq` validates the proposed
+/// mechanism against it, and without the attribute the check would be skipped.
+/// Compile-time guard for the default catalog (custom catalogs are checked in
+/// [`LogicalDevice::with_capacity`]).
+const fn assert_association_has_authentication_mechanism(attrs: &[AttrSpec], obis: ObisCode) {
+    assert!(
+        has_authentication_mechanism_name(attrs, obis),
+        "an Association LN must have authentication_mechanism_name (attr 6)"
+    );
+}
+
+/// A ciphering application context requires the association to reference a
+/// Security setup (attr 9). Compile-time guard for the default catalog (custom
+/// catalogs must uphold the same rule).
+const fn assert_ciphering_has_security_setup(
+    context: ApplicationContextName,
+    obis: ObisCode,
+    attrs: &[AttrSpec],
+) {
+    if matches!(
+        context,
+        ApplicationContextName::LogicalNameCiphering | ApplicationContextName::ShortNameCiphering
+    ) {
+        assert!(
+            has_security_setup_reference(attrs, obis),
+            "a ciphering Association LN must have security_setup_reference (attr 9)"
+        );
+    }
+}
+
+/// Whether the registry has the `Invocation counter` (attr 2) for setup `instance`.
+const fn has_invocation_counter(attrs: &[AttrSpec], instance: u8) -> bool {
+    let counter = invocation_counter_obis(0, instance);
+    let mut i = 0;
+    while i < attrs.len() {
+        if attrs[i].key.attribute_id == 2 && obis_eq(attrs[i].key.obis, counter) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Every Security setup in the default registry must have its `Invocation
+/// counter` object (`0-b-43-1-e-255`): the client reads it to resynchronise
+/// after reconnects (Blue Book 6.2.36). Compile-time guard for the default
+/// catalog (custom catalogs are checked in [`LogicalDevice::with_capacity`]).
+const fn assert_security_setups_have_invocation_counters(attrs: &[AttrSpec]) {
+    let mut i = 0;
+    while i < attrs.len() {
+        if attrs[i].key.attribute_id == ATTR_SECURITY_SUITE {
+            if let Some(instance) = security_setup_instance(attrs[i].key.obis) {
+                assert!(
+                    has_invocation_counter(attrs, instance),
+                    "a Security setup must have an Invocation counter object (0-b-43-1-e-255)"
+                );
+            }
+        }
+        i += 1;
+    }
+}
+
+const _: () = {
+    assert_ciphering_has_security_setup(DEFAULT_APP_CONTEXT, ASSOC_LN_PUBLIC_OBIS, ATTRS);
+    assert_ciphering_has_security_setup(DEFAULT_APP_CONTEXT, ASSOC_LN_READER_OBIS, ATTRS);
+    assert_ciphering_has_security_setup(
+        CONFIGURATOR_APP_CONTEXT,
+        ASSOC_LN_CONFIGURATOR_OBIS,
+        ATTRS,
+    );
+    assert_association_has_authentication_mechanism(ATTRS, ASSOC_LN_PUBLIC_OBIS);
+    assert_association_has_authentication_mechanism(ATTRS, ASSOC_LN_READER_OBIS);
+    assert_association_has_authentication_mechanism(ATTRS, ASSOC_LN_CONFIGURATOR_OBIS);
+    assert_security_setups_have_invocation_counters(ATTRS);
+};
 
 /// Instance number (`e`) of the default Security setup. All security-related
 /// objects of the same association share it (Blue Book 6.2.36): the Security
@@ -191,19 +515,46 @@ pub const SECURITY_SETUP_INSTANCE: u8 = 1;
 /// OBIS of the Security setup object (class_id 64): `0.0.43.0.e.255` (e = 1, 2, …).
 pub const SECURITY_SETUP_OBIS: ObisCode = ObisCode::new(0, 0, 43, 0, SECURITY_SETUP_INSTANCE, 255);
 
+/// Maximum number of Security setup instances a server holds (one RAM slot per
+/// catalog Security setup object). About 80 bytes per slot (keys + GUEK
+/// counters); raise this constant if a device needs more setups.
+pub const MAX_SECURITY_SETUPS: usize = 4;
+
+/// Instance number (`e`) of a Security setup OBIS `0-0-43-0-e-255`, or `None`
+/// when `obis` is not in that shape.
+pub const fn security_setup_instance(obis: ObisCode) -> Option<u8> {
+    let b = obis.bytes;
+    if b[0] == 0 && b[1] == 0 && b[2] == 43 && b[3] == 0 && b[4] != 0 && b[5] == 255 {
+        Some(b[4])
+    } else {
+        None
+    }
+}
+
+/// OBIS of the `Invocation counter` Data object for setup instance `e` on
+/// channel `b`: `0-b-43-1-e-255` (Blue Book Ed. 14, 6.2.36).
+pub const fn invocation_counter_obis(channel: u8, instance: u8) -> ObisCode {
+    ObisCode::new(0, channel, 43, 1, instance, 255)
+}
+
+/// Whether `obis` is an `Invocation counter` object `0-b-43-1-e-255`.
+pub const fn is_invocation_counter_obis(obis: ObisCode) -> bool {
+    let b = obis.bytes;
+    b[0] == 0 && b[2] == 43 && b[3] == 1 && b[4] != 0 && b[5] == 255
+}
+
 /// OBIS of the standard GUEK `Invocation counter` Data object (Blue Book Ed. 14,
 /// 6.2.36: `0-b-43-1-e-255`, here `b = 0` and `e = SECURITY_SETUP_INSTANCE`).
 /// It holds the invocation counter element of the IV **received from the
 /// client** on that channel, i.e. the server's lowest acceptable client IC
-/// ([`LogicalDevice::client_glo_ic`]), persisted for replay protection and client
-/// resynchronisation.
+/// (`SecuritySetupState::glo_client_ic`), persisted for replay protection and
+/// client resynchronisation.
 ///
 /// BB: "Invocation counter objects hold the invocation counter element of the
 /// initialization vector"; the value in group `b` identifies the client's
 /// communication channel ("the same client may use different communication
 /// channels … the invocation counter on the different channels may be different").
-pub const INVOCATION_COUNTER_OBIS: ObisCode =
-    ObisCode::new(0, 0, 43, 1, SECURITY_SETUP_INSTANCE, 255);
+pub const INVOCATION_COUNTER_OBIS: ObisCode = invocation_counter_obis(0, SECURITY_SETUP_INSTANCE);
 
 /// Security setup object (class_id 64) — stores `security_suite` (attr 3) and
 /// `server_system_title` (attr 5).
@@ -218,7 +569,7 @@ pub static SECURITY_SETUP_OBJ: SecuritySetup = SecuritySetup::new(SECURITY_SETUP
 
 /// GUEK `Invocation counter` object (Blue Book 6.2.36): `0.0.43.1.e.255`.
 /// Registered in the default catalog together with the Security setup when
-/// ciphering is enabled; its value is computed from `LogicalDevice::client_glo_ic`.
+/// ciphering is enabled; its value is computed from `SecuritySetupState::glo_client_ic`.
 #[cfg(feature = "hls-gmac")]
 pub static INVOCATION_COUNTER_OBJ: DataObject = DataObject::new(INVOCATION_COUNTER_OBIS);
 
@@ -361,6 +712,11 @@ pub fn init_ldn_base() -> &'static mut OctetStringSized<16> {
 static ASSOC_SECRET_READER: OnceCell<OctetString<16>> = OnceCell::new();
 static ASSOC_SECRET_CONFIGURATOR: OnceCell<OctetString<16>> = OnceCell::new();
 
+/// Security setup `security_policy` (attr 2) RAM slot — a `Persistent` value
+/// changed only through the `security_activate` method (default policy `0`).
+#[cfg(feature = "hls-gmac")]
+static SECURITY_SETUP_POLICY: OnceCell<Enum> = OnceCell::new();
+
 /// Default LLS password (the standard DLMS ABCDEFGH).
 const DEFAULT_LLS_SECRET: &[u8] = b"ABCDEFGH";
 
@@ -374,16 +730,26 @@ fn init_assoc_secret_configurator() -> &'static mut OctetString<16> {
     ASSOC_SECRET_CONFIGURATOR.init(OctetString::new(DEFAULT_LLS_SECRET))
 }
 
+/// Initialize the Security setup `security_policy` slot (default `0`).
+#[cfg(feature = "hls-gmac")]
+fn init_security_policy() -> &'static mut Enum {
+    SECURITY_SETUP_POLICY.init(Enum(0))
+}
+
 /// Initialize the default RAM slots in `mutable`: slot 0 — base LDN
-/// ([`init_ldn_base`]), slots 2–3 — the LLS secrets of the reader/configurator
-/// associations (attr 7). The public association is anonymous, so it has no
-/// secret.
+/// ([`init_ldn_base`]), slot 1 — Security setup `security_policy` (attr 2),
+/// slots 2–3 — the LLS secrets of the reader/configurator associations (attr 7).
+/// The public association is anonymous, so it has no secret.
 ///
 /// The Security setup `server_system_title` (attr 5) has no slot: it is derived
 /// from the LDN (`MAN_ID` + its last 5 octets). The `mutable` array must contain
 /// at least 4 slots.
 pub fn init_mutable_defaults(mutable: &mut [Option<&'static mut dyn Codec>]) {
     mutable[0] = Some(init_ldn_base());
+    #[cfg(feature = "hls-gmac")]
+    {
+        mutable[1] = Some(init_security_policy());
+    }
     mutable[2] = Some(init_assoc_secret_reader());
     mutable[3] = Some(init_assoc_secret_configurator());
 }
@@ -520,13 +886,20 @@ impl HlsChallenge {
     fn is_empty(&self) -> bool {
         self.len == 0
     }
+
+    /// Securely wipe the challenge bytes.
+    fn wipe(&mut self) {
+        crate::wipe::secure_wipe(&mut self.buf);
+        self.len = 0;
+    }
 }
 
 /// Transient HLS-handshake state (CtoS/StoC/mechanism/certificate).
 ///
 /// Lives in the [`HlsPool`], indexed by [`Settings::hls_slot`]. The slot is
 /// released after pass 3/4, on RLRQ and on disconnect. Concurrent HLS AAs that
-/// use GUEK are still serialized by [`LogicalDevice::guek_owner`].
+/// share one Security setup's GUEK are serialized by the per-setup owner
+/// (`SecuritySetupState::guek_owner`); different setups can run concurrently.
 #[cfg(all(
     any(feature = "tcp", feature = "ble"),
     any(feature = "hls-gmac", feature = "ecdsa_p256", feature = "ecdsa_p384")
@@ -538,6 +911,13 @@ struct HlsHandshake {
     ctos: HlsChallenge,
     /// Server challenge (StoC) sent in `responding-authentication-value` (pass 2).
     stoc: HlsChallenge,
+    /// Lowest acceptable GUEK client IC at handshake start (after the AARQ was
+    /// deciphered). Pass 3 compares the challenge IC against this **snapshot**:
+    /// when the challenge is carried by a protected frame, the outer frame is
+    /// deciphered first and already advances `client_glo_ic` past the value the
+    /// client used for `f(StoC)` (Green Book 9.2.3.3.7.3).
+    #[cfg(feature = "hls-gmac")]
+    client_ic: u32,
     /// Client certificate (calling-AE-qualifier) — ECDSA only.
     #[cfg(any(feature = "ecdsa_p256", feature = "ecdsa_p384"))]
     qualifier: CallingAeQualifier,
@@ -553,9 +933,17 @@ impl HlsHandshake {
             mechanism,
             ctos: HlsChallenge::empty(),
             stoc: HlsChallenge::empty(),
+            #[cfg(feature = "hls-gmac")]
+            client_ic: 0,
             #[cfg(any(feature = "ecdsa_p256", feature = "ecdsa_p384"))]
             qualifier: CallingAeQualifier::None,
         }
+    }
+
+    /// Securely wipe the transient challenge state.
+    fn wipe(&mut self) {
+        self.ctos.wipe();
+        self.stoc.wipe();
     }
 }
 
@@ -613,6 +1001,9 @@ impl<const D: usize> DedicatedPool<D> {
     }
 
     pub(crate) fn free(&mut self, slot: u8) {
+        if let Some(state) = self.slots.get_mut(slot as usize).and_then(|s| s.as_mut()) {
+            state.key.wipe();
+        }
         pool_free(&mut self.slots, slot);
     }
 }
@@ -632,6 +1023,22 @@ impl<const BT: usize> BlockPool<BT> {
     /// Current block-transfer state for `ctx`'s AA (pool lookup).
     fn state(&self, ctx: &Settings) -> Option<GetBlock> {
         self.slots.get(ctx.block_slot as usize).and_then(|s| *s)
+    }
+
+    /// Whether **any** AA of this device (not only `ctx`'s) is transferring
+    /// `descriptor` with `get-response-with-datablock`.
+    ///
+    /// The pool is device-wide, so a SET from another association could otherwise
+    /// change a value that is being read block by block. The descriptor is
+    /// compared as received by GET, i.e. the base Association LN alias
+    /// (`0.0.40.0.0.255`) is not normalised: no writable attribute of the default
+    /// catalog is block-transferred through that alias, so this is sufficient.
+    #[cfg_attr(not(any(feature = "tcp", feature = "ble")), allow(dead_code))]
+    fn is_in_flight(&self, descriptor: CosemAttributeDescriptor) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|block| block.descriptor == descriptor)
     }
 
     /// Start a block transfer for `ctx`, allocating a pool slot (`false` if full).
@@ -668,10 +1075,10 @@ impl<const BT: usize> BlockPool<BT> {
 
 /// Pool of in-progress HLS handshakes, indexed by [`Settings::hls_slot`].
 ///
-/// NOTE: the pool removes the *HLS* serialization, but concurrent HLS AAs that
-/// use GUEK are still impossible — [`LogicalDevice::guek_owner`] is per logical
-/// device (one IC pair). Concurrency requires a dedicated key per AA (or future
-/// per-client ICs).
+/// NOTE: the pool removes the *HLS* serialization, but AAs that share one
+/// Security setup's GUEK are serialized by the per-setup owner
+/// (`SecuritySetupState::guek_owner`). Different setups (distinct GUEK) can run
+/// concurrently; concurrency on one setup requires a dedicated key per AA.
 #[cfg(all(
     any(feature = "tcp", feature = "ble"),
     any(feature = "hls-gmac", feature = "ecdsa_p256", feature = "ecdsa_p384")
@@ -707,6 +1114,9 @@ impl<const H: usize> HlsPool<H> {
     fn start(&mut self, settings: &mut Settings, mechanism: u8) -> bool {
         if settings.hls_slot != NO_SLOT {
             if let Some(slot) = self.slots.get_mut(settings.hls_slot as usize) {
+                if let Some(existing) = slot.as_mut() {
+                    existing.wipe();
+                }
                 *slot = Some(HlsHandshake::empty_with(mechanism));
                 return true;
             }
@@ -722,6 +1132,9 @@ impl<const H: usize> HlsPool<H> {
     }
 
     fn free(&mut self, slot: u8) {
+        if let Some(handshake) = self.slots.get_mut(slot as usize).and_then(|s| s.as_mut()) {
+            handshake.wipe();
+        }
         pool_free(&mut self.slots, slot);
     }
 
@@ -737,6 +1150,21 @@ impl<const H: usize> HlsPool<H> {
 /// `H` — concurrent HLS handshakes. The depth is a device-wide budget (one
 /// instance per device), independent of each server's connection limit `N`.
 ///
+/// Source of cryptographically strong random bytes (Green Book 9.2.3.5).
+///
+/// A plain function pointer: zero-sized and `Copy`, so the same source can be
+/// installed once on [`Pools`] and shared by every logical device of a physical
+/// device. It is the common interface for both desktop (OS entropy) and embedded
+/// (hardware TRNG) implementations.
+///
+/// Returns `false` if no random bytes could be produced (TRNG error/test failure,
+/// OS entropy unavailable). The server then fails closed: an HLS association is
+/// rejected instead of being authenticated with predictable challenges.
+///
+/// A stateful implementation keeps its state in a `static` (guarded by
+/// `critical-section` if it can be accessed from several contexts).
+pub type Rng = fn(&mut [u8]) -> bool;
+
 /// TODO(view): подумать потом про вью из срезов (`PoolsView<'_>` с тремя
 /// `&mut [Option<T>]`) вместо трёх const-параметров — уберёт cfg-заглушку `H`.
 pub struct Pools<const D: usize, const BT: usize, const H: usize> {
@@ -753,6 +1181,8 @@ pub struct Pools<const D: usize, const BT: usize, const H: usize> {
         any(feature = "hls-gmac", feature = "ecdsa_p256", feature = "ecdsa_p384")
     )))]
     _unused_hls: [(); H],
+    /// Cryptographic random source; `None` → HLS is refused (fail-closed).
+    rng: Option<Rng>,
 }
 
 impl<const D: usize, const BT: usize, const H: usize> Pools<D, BT, H> {
@@ -770,7 +1200,22 @@ impl<const D: usize, const BT: usize, const H: usize> Pools<D, BT, H> {
                 any(feature = "hls-gmac", feature = "ecdsa_p256", feature = "ecdsa_p384")
             )))]
             _unused_hls: [(); H],
+            rng: None,
         }
+    }
+
+    /// Install the cryptographic random source (before serving).
+    ///
+    /// Required for HLS (`hls-gmac` / ECDSA): without it, those associations are
+    /// rejected instead of being authenticated with a predictable `StoC`
+    /// (Green Book 9.2.3.5).
+    pub fn set_rng(&mut self, rng: Rng) {
+        self.rng = Some(rng);
+    }
+
+    /// The installed random source, if any.
+    pub fn rng(&self) -> Option<Rng> {
+        self.rng
     }
 
     /// Free all pool slots of one AA (RLRQ / disconnect).
@@ -790,12 +1235,15 @@ impl<const D: usize, const BT: usize, const H: usize> Pools<D, BT, H> {
 /// A physical DLMS/COSEM device may contain more than one logical device. Each
 /// logical device has its own COSEM object model, its own `server_SAP`
 /// (`destination wPort`) and its own `Security setup` / keys, while the physical
-/// device shares one transport input and one RAM budget for the cold-state pools
-/// ([`Pools`]: dedicated keys, block transfers, HLS handshakes).
+/// device shares one transport input, one media [`ConnectionManager`] and one
+/// RAM budget for the cold-state pools ([`Pools`]: dedicated keys, block
+/// transfers, HLS handshakes).
 ///
 /// `M` — number of logical devices (their `server_SAP` values must be unique);
-/// `N` — session capacity of each device; `D`/`BT`/`H` — the shared pool depths.
-/// The application builds the array of [`LogicalDevice`]s and the [`Pools`] (the
+/// `N` — maximum number of concurrent transport connections of the physical
+/// device (and the `LogicalDevice` session-capacity parameter); `D`/`BT`/`H` —
+/// the shared pool depths. The application builds the array of
+/// [`LogicalDevice`]s, the [`Pools`] and the [`ConnectionManager`] (the
 /// catalogs are application-specific), then routes WPDUs with
 /// `PhysicalDevice::dispatcher` (feature `tcp`/`ble`).
 pub struct PhysicalDevice<
@@ -809,6 +1257,8 @@ pub struct PhysicalDevice<
     pub logical_devices: [LogicalDevice<N>; M],
     /// Device-wide cold-state pools shared by all logical devices.
     pub pools: Pools<D, BT, H>,
+    /// Media-level connection manager (transport slots and HDLC address).
+    pub connection_manager: ConnectionManager<N>,
 }
 
 impl<const M: usize, const N: usize, const D: usize, const BT: usize, const H: usize>
@@ -840,8 +1290,12 @@ impl<const M: usize, const N: usize, const D: usize, const BT: usize, const H: u
     ///
     /// If two logical devices advertise the same `server_SAP` (ambiguous routing).
     pub fn dispatcher(&mut self) -> Dispatcher<'_, N, D, BT, H> {
-        Dispatcher::new(&mut self.pools, &mut self.logical_devices)
-            .expect("the logical devices have unique server_SAP values")
+        Dispatcher::new(
+            &mut self.pools,
+            &mut self.connection_manager,
+            &mut self.logical_devices,
+        )
+        .expect("the logical devices have unique server_SAP values")
     }
 }
 
@@ -872,6 +1326,10 @@ pub enum Error {
     /// encryption must fail and the key must be re-established, which resets the
     /// counter to 0 (Green Book 9.2.3.3.7.3).
     CounterExhausted,
+    /// `Push setup` configuration for a server-initiated connection is missing
+    /// or invalid.
+    #[cfg(feature = "connection-manager")]
+    PushSetup(PushSetupError),
 }
 
 impl fmt::Display for Error {
@@ -886,6 +1344,8 @@ impl fmt::Display for Error {
             Error::DuplicateServerSap => write!(f, "two servers share one server_SAP"),
             Error::Storage(m) => write!(f, "nvm: {m}"),
             Error::CounterExhausted => write!(f, "invocation counter exhausted"),
+            #[cfg(feature = "connection-manager")]
+            Error::PushSetup(e) => write!(f, "push setup: {e}"),
         }
     }
 }
@@ -1000,19 +1460,19 @@ pub type MethodAccess = Access<MethodAccessMode>;
 impl Access<AttributeAccessMode> {
     /// Whether reading (GET) is allowed for the context.
     pub fn can_read(self, settings: &Settings) -> bool {
-        matches!(self.for_sap(settings.client_sap), Some(m) if m.can_read(settings.authenticated))
+        matches!(self.for_sap(settings.client_sap), Some(m) if m.can_read(settings.state.authenticated()))
     }
 
     /// Whether writing (SET) is allowed for the context.
     pub fn can_write(self, settings: &Settings) -> bool {
-        matches!(self.for_sap(settings.client_sap), Some(m) if m.can_write(settings.authenticated))
+        matches!(self.for_sap(settings.client_sap), Some(m) if m.can_write(settings.state.authenticated()))
     }
 }
 
 impl Access<MethodAccessMode> {
     /// Whether method invocation (ACTION) is allowed for the context.
     pub fn can_call(self, settings: &Settings) -> bool {
-        matches!(self.for_sap(settings.client_sap), Some(m) if m.can_call(settings.authenticated))
+        matches!(self.for_sap(settings.client_sap), Some(m) if m.can_call(settings.state.authenticated()))
     }
 }
 
@@ -1069,6 +1529,7 @@ const fn has_handler(class_id: ClassId, method_id: i8) -> bool {
         (ClassId::AssociationLn, METHOD_CHANGE_HLS_SECRET)
             | (ClassId::AssociationLn, METHOD_REPLY_TO_HLS_AUTHENTICATION)
             | (ClassId::SecuritySetup, METHOD_KEY_TRANSFER)
+            | (ClassId::SecuritySetup, METHOD_SECURITY_ACTIVATE)
     )
 }
 
@@ -1270,18 +1731,14 @@ const SHARED_READ: Access = Access::new(
 );
 
 /// `security_policy` (attr 2) of Security setup: default `0` (no crypto
-/// protection required). Static for now (BB marks attr 2 static). TODO: make it
-/// `Persistent`/updatable via the `security_activate` method (Security setup
-/// method 1) when that is implemented.
-#[cfg(feature = "hls-gmac")]
-pub static SECURITY_SETUP_POLICY_VALUE: Enum = Enum(0);
-
-/// `security_policy` (attr 2) of Security setup.
+/// protection required). A `Persistent` RAM slot (index 1), changed only through
+/// the `security_activate` method (Blue Book 6.2.36): the attribute itself is
+/// read-only, so a client cannot SET it directly.
 #[cfg(feature = "hls-gmac")]
 pub const SECURITY_SETUP_POLICY_DESC: AttrSpec = AttrSpec {
     key: SecuritySetup::new(SECURITY_SETUP_OBIS).security_policy(),
     access: SHARED_READ,
-    kind: AttrKind::Static(&SECURITY_SETUP_POLICY_VALUE),
+    kind: AttrKind::Persistent(1),
 };
 
 /// `security_suite` (attr 3) Security setup (Static, read-only, shared).
@@ -1531,6 +1988,11 @@ pub const METHODS: &[MethodSpec] = &[
     #[cfg(feature = "hls-gmac")]
     MethodSpec {
         key: SecuritySetup::new(SECURITY_SETUP_OBIS).key_transfer(),
+        access: CONFIGURATOR_METHOD_ACCESS,
+    },
+    #[cfg(feature = "hls-gmac")]
+    MethodSpec {
+        key: SecuritySetup::new(SECURITY_SETUP_OBIS).security_activate(),
         access: CONFIGURATOR_METHOD_ACCESS,
     },
     MethodSpec {
@@ -1845,12 +2307,84 @@ pub trait Nvm: Send + Sync {
     fn commit(&mut self) -> Result<(), Error>;
 }
 
+/// NVM backend for `Persistent` attributes and the base offset of its
+/// fixed-size records (attached via [`LogicalDevice::set_nvm_persistent`]).
+///
+/// Each persistent RAM slot has a [`Self::slot_len`]-byte record at
+/// `offset + slot * slot_len`; the unused tail is zero padding. A fixed stride
+/// keeps the layout deterministic without a heap and lets a byte-addressed
+/// backend (e.g. the PC fast store) address each record directly.
+struct PersistentRegion {
+    nvm: &'static mut dyn Nvm,
+    offset: usize,
+    slot_len: usize,
+}
+
+/// Magic of a persisted attribute record (`"ATR1"`).
+const NVM_ATTR_MAGIC: [u8; 4] = *b"ATR1";
+/// Record header: magic (4) + encoded length (u16 BE) + CRC-32 of the payload (4).
+const NVM_ATTR_HEADER: usize = 10;
+/// Arena slots used to decode one persisted value (nested structures/arrays).
+/// Persisted configuration values are small and flat in practice; a value that
+/// needs more nesting than this is left at its factory default.
+const NVM_ATTR_ARENA: usize = 32;
+/// Width of the dirty bitmap: `NVM_DIRTY_WORDS * 64` slots (256). A persistent
+/// slot index `>= NVM_DIRTY_BITS` forces a full rewrite on
+/// [`LogicalDevice::flush_persistent`].
+const NVM_DIRTY_WORDS: usize = 4;
+const NVM_DIRTY_BITS: usize = NVM_DIRTY_WORDS * 64;
+
+/// CRC-32 (IEEE, reflected) — detects torn/partial persistent records so a
+/// corrupted value falls back to the factory default instead of decoding to
+/// garbage.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// One attached NVM backend and the base offset of its records.
+///
+/// The counters (hot) and the keys (cold) are attached separately: IC is
+/// rewritten on every protected APDU / HLS step, while keys change only on
+/// `key_transfer`. Two independent regions keep the frequent IC erases away
+/// from the key sector (flash wear and power-loss isolation).
+#[cfg(feature = "hls-gmac")]
+struct NvmRegion {
+    nvm: &'static mut dyn Nvm,
+    offset: usize,
+}
+
 /// Magic of the persisted GUEK invocation-counter record (`"KIC1"`).
 #[cfg(feature = "hls-gmac")]
 const NVM_IC_MAGIC: [u8; 4] = *b"KIC1";
 /// Record layout: magic (4) + server counter (u32 BE) + client counter (u32 BE).
 #[cfg(feature = "hls-gmac")]
 const NVM_IC_LEN: usize = 12;
+
+/// Magic of the persisted Security-setup key record (`"KEY1"`).
+#[cfg(feature = "hls-gmac")]
+const NVM_KEY_MAGIC: [u8; 4] = *b"KEY1";
+/// Record layout: magic (4) + `KEK` (16) + `GUEK` (16) + `GBEK` (16) + `GAK` (16).
+#[cfg(feature = "hls-gmac")]
+const NVM_KEY_LEN: usize = 4 + 4 * 16;
+
+/// How far ahead the **server** GUEK invocation counter is reserved in NVM.
+///
+/// Each reservation writes `next + SERVER_IC_RESERVE_WINDOW` (never reusing an
+/// IV on reboot, when the counter starts at the reserved value), so the hot
+/// counter record is written about once per window instead of once per
+/// protected APDU. The client's IC is persisted at the same cadence, giving a
+/// bounded replay window; call [`LogicalDevice::persist_invocation_counters`] on
+/// graceful shutdown for exact values.
+#[cfg(feature = "hls-gmac")]
+pub const SERVER_IC_RESERVE_WINDOW: u32 = 1024;
 
 /// Global symmetric keys of the Security setup (security material).
 ///
@@ -1882,14 +2416,183 @@ impl SecurityKeys {
             gak: [0; 16],
         }
     }
+
+    /// Securely wipe the key material in place.
+    pub(crate) fn wipe(&mut self) {
+        crate::wipe::secure_wipe(&mut self.kek);
+        crate::wipe::secure_wipe(&mut self.guek);
+        crate::wipe::secure_wipe(&mut self.gbek);
+        crate::wipe::secure_wipe(&mut self.gak);
+    }
 }
 
-/// Global GUEK owner (see [`LogicalDevice::guek_owner`]).
+/// RAM state of one Security setup instance: the provisioned key material plus
+/// the invocation counters bound to the global key (GUEK/GAK).
 ///
-/// The GUEK invocation counters are global, so at most one AA per server may use
-/// GUEK at a time. Even with the per-connection HLS pool (`Pools::hls`), two
-/// HLS AAs that use GUEK cannot proceed concurrently; concurrency requires a
-/// dedicated key per AA (or future per-client ICs).
+/// The counters are **per encryption key**, not per association (Green Book
+/// 9.2.3.3.7.3): they advance across AAs and are reset only when the key is
+/// (re)established. Keeping them next to the keys they belong to makes that
+/// lifetime explicit, and lets a future multi-setup server keep one slot per
+/// `security_setup_reference`.
+#[derive(Debug, Clone, Copy)]
+struct SecuritySetupState {
+    /// Catalog OBIS of this setup (`0.0.43.0.e.255`); `None` for an
+    /// unprovisioned slot.
+    #[cfg_attr(not(any(feature = "tcp", feature = "ble")), allow(dead_code))]
+    obis: Option<ObisCode>,
+    /// `KEK`/`GUEK`/`GBEK`/`GAK`.
+    keys: SecurityKeys,
+    /// Lowest acceptable **client** invocation counter for incoming `glo-*`
+    /// APDUs (GUEK decryption). Exposed as the standard "Invocation counter"
+    /// object `0-b-43-1-e-255`.
+    #[cfg(feature = "hls-gmac")]
+    glo_client_ic: u32,
+    /// Outgoing **server** invocation counter for `glo-*` responses and the AARE
+    /// `glo-initiateResponse` (GUEK encryption). Persisted, not exposed.
+    #[cfg(feature = "hls-gmac")]
+    glo_server_ic: u32,
+    /// Highest server IC reserved in NVM (high-water mark). The hot record is
+    /// written only when `glo_server_ic` overtakes this value, and on reboot the
+    /// counter starts here (skipping forward, never reusing an IV).
+    #[cfg(feature = "hls-gmac")]
+    glo_server_reserved: u32,
+    /// Connection that currently has an AA using **this setup's** GUEK, if any.
+    /// The GUEK counters are per Security setup, so the owner is per slot:
+    /// different setups can be used concurrently, one setup is serialized.
+    #[cfg(any(feature = "tcp", feature = "ble"))]
+    guek_owner: Option<GuekOwner>,
+}
+
+impl SecuritySetupState {
+    /// An empty slot (no catalog object, zero keys and counters).
+    const UNPROVISIONED: Self = Self {
+        obis: None,
+        keys: SecurityKeys::new(),
+        #[cfg(feature = "hls-gmac")]
+        glo_client_ic: 0,
+        #[cfg(feature = "hls-gmac")]
+        glo_server_ic: 0,
+        #[cfg(feature = "hls-gmac")]
+        glo_server_reserved: 0,
+        #[cfg(any(feature = "tcp", feature = "ble"))]
+        guek_owner: None,
+    };
+
+    const fn new(obis: ObisCode) -> Self {
+        Self {
+            obis: Some(obis),
+            keys: SecurityKeys::new(),
+            #[cfg(feature = "hls-gmac")]
+            glo_client_ic: 0,
+            #[cfg(feature = "hls-gmac")]
+            glo_server_ic: 0,
+            #[cfg(feature = "hls-gmac")]
+            glo_server_reserved: 0,
+            #[cfg(any(feature = "tcp", feature = "ble"))]
+            guek_owner: None,
+        }
+    }
+}
+
+/// RAM state of the device's Security setup instances.
+///
+/// `S` — number of Security setup objects. Today a device has exactly one
+/// provisioned slot (`S = 1`); the array keeps room for several setups, each
+/// addressed by the association's `security_setup_reference` (attr 9).
+struct SecuritySetups<const S: usize = MAX_SECURITY_SETUPS> {
+    slots: [SecuritySetupState; S],
+}
+
+impl<const S: usize> SecuritySetups<S> {
+    /// All slots unprovisioned.
+    fn empty() -> Self {
+        Self {
+            slots: [SecuritySetupState::UNPROVISIONED; S],
+        }
+    }
+
+    /// Provision the next free slot for the setup at `obis`; returns its slot
+    /// index, or `None` if all slots are used or `obis` is already provisioned.
+    fn provision(&mut self, obis: ObisCode) -> Option<usize> {
+        if self.slots.iter().any(|s| s.obis == Some(obis)) {
+            return None;
+        }
+        let idx = self.slots.iter().position(|s| s.obis.is_none())?;
+        self.slots[idx] = SecuritySetupState::new(obis);
+        Some(idx)
+    }
+
+    /// The device-wide setup (default slot 0).
+    fn primary(&self) -> &SecuritySetupState {
+        &self.slots[0]
+    }
+
+    fn primary_mut(&mut self) -> &mut SecuritySetupState {
+        &mut self.slots[0]
+    }
+
+    /// Slot index of the setup with catalog OBIS `obis`, if provisioned.
+    #[cfg(any(feature = "tcp", feature = "ble"))]
+    fn resolve(&self, obis: &ObisCode) -> Option<usize> {
+        self.slots.iter().position(|s| s.obis == Some(*obis))
+    }
+
+    /// Slot of the setup matching an `Invocation counter` object
+    /// `0-b-43-1-e-255` (same instance `e` as its Security setup).
+    #[cfg(feature = "hls-gmac")]
+    fn invocation_counter_slot(&self, obis: &ObisCode) -> Option<usize> {
+        if !is_invocation_counter_obis(*obis) {
+            return None;
+        }
+        let instance = obis.bytes[4];
+        self.slots
+            .iter()
+            .position(|s| s.obis.and_then(security_setup_instance) == Some(instance))
+    }
+
+    /// Whether installing `keys` in `slot` would duplicate another provisioned
+    /// setup's non-zero GUEK or GAK — which would collide their IV counters
+    /// (one counter per key, Green Book 9.2.3.3.7.3).
+    #[cfg(all(any(feature = "tcp", feature = "ble"), feature = "hls-gmac"))]
+    fn has_conflicting_guek(&self, slot: usize, keys: &SecurityKeys) -> bool {
+        const ZERO: [u8; 16] = [0; 16];
+        self.slots.iter().enumerate().any(|(i, other)| {
+            i != slot
+                && other.obis.is_some()
+                && ((keys.guek != ZERO && keys.guek == other.keys.guek)
+                    || (keys.gak != ZERO && keys.gak == other.keys.gak))
+        })
+    }
+
+    #[cfg(all(any(feature = "tcp", feature = "ble"), feature = "hls-gmac"))]
+    fn get(&self, slot: usize) -> &SecuritySetupState {
+        &self.slots[slot]
+    }
+
+    #[cfg(all(any(feature = "tcp", feature = "ble"), feature = "hls-gmac"))]
+    fn get_mut(&mut self, slot: usize) -> &mut SecuritySetupState {
+        &mut self.slots[slot]
+    }
+
+    /// Current GUEK owner of `slot`, if any.
+    #[cfg(any(feature = "tcp", feature = "ble"))]
+    fn guek_owner(&self, slot: usize) -> Option<GuekOwner> {
+        self.slots[slot].guek_owner
+    }
+
+    #[cfg(any(feature = "tcp", feature = "ble"))]
+    fn set_guek_owner(&mut self, slot: usize, owner: Option<GuekOwner>) {
+        self.slots[slot].guek_owner = owner;
+    }
+}
+
+/// GUEK owner of one Security setup (see [`SecuritySetupState::guek_owner`]).
+///
+/// The GUEK invocation counters are per Security setup, so at most one AA per
+/// setup may use GUEK at a time. Even with the per-connection HLS pool
+/// (`Pools::hls`), two HLS AAs that share a setup's GUEK cannot proceed
+/// concurrently; different setups (distinct GUEK) can. Concurrency on one setup
+/// requires a dedicated key per AA.
 #[cfg(any(feature = "tcp", feature = "ble"))]
 #[derive(Debug, Clone, Copy)]
 struct GuekOwner {
@@ -1912,82 +2615,45 @@ pub struct LogicalDevice<const N: usize = 3> {
     attrs: &'static [AttrDesc],
     /// ROM: sorted method registry (key + rights); see [`merge_methods`].
     methods: &'static [MethodDesc],
+    /// Derived per-AA service capabilities (see [`Conformances`]); built from the
+    /// attribute/method registries at construction time. Read by AARQ negotiation
+    /// (`offered_conformance`), which exists only with `tcp`/`ble`.
+    #[cfg_attr(not(any(feature = "tcp", feature = "ble")), allow(dead_code))]
+    conformances: Conformances,
     /// ROM: codec array for Static attributes (slot from [`RomKind::Static`]).
     codecs: &'static [&'static dyn Codec],
     /// RAM: mutable-value slots (index — the `u16` slot from [`RomKind`]).
     mutable: &'static mut [Option<&'static mut dyn Codec>],
-    /// RAM: global security keys (`KEK`/`GUEK`/`GBEK`/`GAK`, Security setup
-    /// security material). Runtime changes go through the `key_transfer` method.
-    ///
-    /// TODO(NVM): persist after a successful `key_transfer` and restore at
-    /// startup (via [`LogicalDevice::set_security_keys`]). Keys are RAM-only now and are
-    /// lost on reboot.
-    security_keys: SecurityKeys,
-    /// RAM: server invocation counter for GUEK (`glo-*` / `general-glo-*` and the
-    /// AARE `glo-initiateResponse`): the IV element of the outgoing encryption
-    /// function (`Sys-T ‖ IC`). One counter **per encryption key** (9.2.3.3.7.3);
-    /// the dedicated key has its own pair in [`Settings`].
-    ///
-    /// In Blue Book terms the standard "Invocation counter" Data object
-    /// (`0-b-43-1-e-255`, DLMS UA 1000-1 Ed. 14, 6.2.36) is the counter **received
-    /// from the client** ([`Self::client_glo_ic`]). The server's own counter is
-    /// internal and persisted, but not exposed: the client does not need it —
-    /// the server's IC is carried in the security header of every response.
-    ///
-    /// Persisted together with [`Self::client_glo_ic`] in a 12-byte record via
-    /// [`Self::set_nvm`] / [`Self::load_invocation_counters`].
-    ///
-    /// TODO: batch the NVM writes (reserve a forward window, commit every N steps)
-    /// to limit flash wear; a reboot then skips the unused IVs (still monotonic,
-    /// never reused).
+    /// RAM: provisioned security material and the invocation counters bound to
+    /// it (see [`SecuritySetupState`]). Runtime key changes go through the
+    /// `key_transfer` method; initial provisioning / NVM restore via
+    /// [`LogicalDevice::set_security_keys`] / [`LogicalDevice::load_security_keys`].
+    security: SecuritySetups,
+    /// **Hot** NVM region: GUEK invocation counters. Written on every protected
+    /// APDU / HLS step, so it should be a separate flash region/device from the
+    /// keys. Attached via [`Self::set_nvm_ic`]; each setup has a
+    /// [`NVM_IC_LEN`]-byte record at `offset + slot * NVM_IC_LEN`.
     #[cfg(feature = "hls-gmac")]
-    server_glo_ic: u32,
-    /// RAM: lowest acceptable **client** invocation counter for incoming
-    /// `glo-*` / `general-glo-*` APDUs (EK = GUEK), i.e. the decryption counter of
-    /// the same key. Monotonic across AAs; reset only when the key is
-    /// (re)established ([`Self::set_security_keys`] / `key_transfer`).
-    ///
-    /// Together with [`Self::server_glo_ic`] this is the "pair" of GUEK counters
-    /// persisted; the **standard** Blue Book "Invocation counter" Data object
-    /// (`0-b-43-1-e-255`, 6.2.36) is this counter (received from the client, per
-    /// channel), exposed via [`INVOCATION_COUNTER_OBIS`].
-    ///
-    /// Without persistence a reboot would forget the lowest acceptable value and
-    /// could accept replays — [`Self::load_invocation_counters`] restores it.
+    nvm_ic: Option<NvmRegion>,
+    /// **Cold** NVM region: Security-setup key material. Written only on
+    /// provisioning / `key_transfer`. Attached via [`Self::set_nvm_keys`]; each
+    /// setup has a [`NVM_KEY_LEN`]-byte record at `offset + slot * NVM_KEY_LEN`.
     #[cfg(feature = "hls-gmac")]
-    client_glo_ic: u32,
-    /// Optional non-volatile backend (flash/EEPROM) and the offset of the
-    /// [`NVM_IC_LEN`]-byte GUEK invocation-counter record. Set by the
-    /// application via [`Self::set_nvm`]; the counters are persisted on every
-    /// change (see the `server_glo_ic` TODO about batching for flash wear).
-    #[cfg(feature = "hls-gmac")]
-    nvm: Option<&'static mut dyn Nvm>,
-    #[cfg(feature = "hls-gmac")]
-    nvm_ic_offset: usize,
-    /// RAM: PRNG state for the HLS StoC.
-    ///
-    /// TODO: Green Book 9.2.3.5 requires a strong (preferably non-deterministic)
-    /// RNG. This xorshift32 placeholder is NOT cryptographically secure and its
-    /// default seed is public: seed it from hardware entropy via `set_entropy`.
-    #[cfg(feature = "hls-gmac")]
-    rng: u32,
-    /// RAM: owner of the global GUEK — the connection that currently has an AA
-    /// using GUEK. The GUEK invocation counters (`server_glo_ic`/
-    /// `client_glo_ic`) are global, so only one active AA per server may use
-    /// GUEK; a second GUEK AARQ is rejected `rejected-transient` (Green Book
-    /// 9.4.4.1: ACSE service provider). Cleared on RLRQ and in
-    /// [`LogicalDevice::on_disconnect_session`].
-    #[cfg(any(feature = "tcp", feature = "ble"))]
-    guek_owner: Option<GuekOwner>,
+    nvm_keys: Option<NvmRegion>,
+    /// NVM backend for `Persistent` attributes (attached via
+    /// [`Self::set_nvm_persistent`]). Each persistent RAM slot has a
+    /// [`PersistentRegion::slot_len`]-byte record at `offset + slot * slot_len`.
+    nvm_attrs: Option<PersistentRegion>,
+    /// Dirty bitmap of persistent RAM slots changed since the last
+    /// [`Self::flush_persistent`] (bit = slot index, for slots
+    /// `< NVM_DIRTY_BITS` = 256).
+    attrs_dirty: [u64; NVM_DIRTY_WORDS],
+    /// A persistent slot index `>= NVM_DIRTY_BITS` changed: the next flush
+    /// rewrites every persistent slot. `false` in the common case.
+    attrs_dirty_all: bool,
     /// This server's `server_SAP` (the `destination wPort` a client must address).
     /// Several logical servers on one physical input have distinct SAPs.
     server_sap: u16,
-    #[cfg(feature = "optical")]
-    optical_pool: HdlcPool<N>,
-    #[cfg(feature = "tcp")]
-    tcp_pool: WrapperPool<N>,
-    #[cfg(feature = "ble")]
-    ble_pool: WrapperPool<N>,
 }
 
 /// Attribute value for GET: either a reference to a stored value or a computed
@@ -2029,9 +2695,10 @@ pub enum ComputedKind {
     /// of the LDN value (octet-string).
     ServerSystemTitle,
     /// GUEK `Invocation counter`: lowest acceptable client IC for incoming
-    /// APDUs (`0.0.43.1.e.255`, Blue Book 6.2.36).
+    /// APDUs. The OBIS selects the setup instance (`0-b-43-1-e-255`, Blue Book
+    /// 6.2.36).
     #[cfg(feature = "hls-gmac")]
-    ClientGloInvocationCounter,
+    ClientGloInvocationCounter(ObisCode),
 }
 
 /// Scratch big enough for the small computed values (`xDLMS_context_info` is
@@ -2315,112 +2982,108 @@ impl<const N: usize> LogicalDevice<N> {
     pub fn with_capacity(
         objects: &'static [&'static dyn InterfaceClass],
         attrs: &'static [AttrDesc],
+        methods: &'static [MethodDesc],
         codecs: &'static [&'static dyn Codec],
         mutable: &'static mut [Option<&'static mut dyn Codec>],
         server_sap: u16,
     ) -> Self {
+        // Association LN invariants for custom catalogs (the compile-time guards
+        // above cover the default one):
+        // - `authentication_mechanism_name` (attr 6) is mandatory (Blue Book 5.4.7);
+        //   `process_aarq` validates the proposed mechanism against it;
+        // - a ciphering association must reference a Security setup (attr 9).
+        #[cfg(debug_assertions)]
+        {
+            for (index, object) in objects.iter().enumerate() {
+                let Some(assoc) = object.as_any().downcast_ref::<AssociationLn>() else {
+                    continue;
+                };
+                let has = |attribute_id: i8| {
+                    attrs
+                        .iter()
+                        .any(|d| d.key.object == index as u16 && d.key.attribute_id == attribute_id)
+                };
+                // The base alias (`0.0.40.0.0.255`) has no `client_SAP` and no
+                // attributes of its own: no AA is established from it.
+                if assoc.client_sap().is_some() {
+                    debug_assert!(
+                        has(ATTR_AUTHENTICATION_MECHANISM_NAME),
+                        "an Association LN must have authentication_mechanism_name (attr 6)"
+                    );
+                }
+                if matches!(
+                    assoc.application_context(),
+                    ApplicationContextName::LogicalNameCiphering
+                        | ApplicationContextName::ShortNameCiphering
+                ) {
+                    debug_assert!(
+                        has(ATTR_SECURITY_SETUP_REFERENCE),
+                        "a ciphering Association LN must have security_setup_reference (attr 9)"
+                    );
+                }
+            }
+        }
+        // One RAM slot per catalog Security setup (the target of an AA's
+        // `security_setup_reference`). Without any Security setup object, keep the
+        // device-wide default so single-setup provisioning still works.
+        let mut security = SecuritySetups::empty();
+        let mut setup_count = 0usize;
+        for object in objects {
+            if object.class_id() != ClassId::SecuritySetup {
+                continue;
+            }
+            let obis = object.obis();
+            debug_assert!(
+                security_setup_instance(obis).is_some(),
+                "Security setup OBIS must be 0-0-43-0-e-255"
+            );
+            debug_assert!(
+                setup_count < MAX_SECURITY_SETUPS,
+                "too many Security setup objects: raise MAX_SECURITY_SETUPS"
+            );
+            let slot = security.provision(obis);
+            debug_assert!(slot.is_some(), "duplicate Security setup OBIS");
+            setup_count += 1;
+        }
+        if setup_count == 0 {
+            security.provision(SECURITY_SETUP_OBIS);
+        }
+        // The instance number `e` selects the `Invocation counter` object
+        // `0-b-43-1-e-255`, so it must be unique across setups.
+        #[cfg(debug_assertions)]
+        for i in 0..MAX_SECURITY_SETUPS {
+            let Some(instance) = security.slots[i].obis.and_then(security_setup_instance) else {
+                continue;
+            };
+            for other in &security.slots[i + 1..] {
+                debug_assert!(
+                    other.obis.and_then(security_setup_instance) != Some(instance),
+                    "duplicate Security setup instance number (E)"
+                );
+            }
+        }
         LogicalDevice {
             objects,
             attrs,
-            methods: &[],
+            methods,
+            conformances: offered_conformance_table(attrs, methods),
             codecs,
             mutable,
-            security_keys: SecurityKeys::new(),
+            security,
             #[cfg(feature = "hls-gmac")]
-            server_glo_ic: 0,
+            nvm_ic: None,
             #[cfg(feature = "hls-gmac")]
-            client_glo_ic: 0,
-            #[cfg(feature = "hls-gmac")]
-            nvm: None,
-            #[cfg(feature = "hls-gmac")]
-            nvm_ic_offset: 0,
-            #[cfg(feature = "hls-gmac")]
-            rng: 0x9E37_79B9,
-            #[cfg(any(feature = "tcp", feature = "ble"))]
-            guek_owner: None,
+            nvm_keys: None,
+            nvm_attrs: None,
+            attrs_dirty: [0; NVM_DIRTY_WORDS],
+            attrs_dirty_all: false,
             server_sap,
-            #[cfg(feature = "optical")]
-            optical_pool: HdlcPool::<N>::new(0), // own HDLC address — set via LogicalDevice::set_hdlc_address
-            #[cfg(feature = "tcp")]
-            tcp_pool: WrapperPool::<N>::new(),
-            #[cfg(feature = "ble")]
-            ble_pool: WrapperPool::<N>::new(),
         }
     }
 
     /// This server's `server_SAP` (`destination wPort` in a WPDU).
     pub fn server_sap(&self) -> u16 {
         self.server_sap
-    }
-
-    /// Conformance block supported by this build — the server side of the
-    /// negotiation with the client's `proposed-conformance` (Green Book 9.4.6.1,
-    /// Table 77).
-    ///
-    /// Assembled from the services actually compiled in: a bit is set only when the
-    /// server implements the corresponding service/option. Bit 11
-    /// (`block-transfer-with-get-or-read`) is set by the
-    /// `block_transfer_with_get_or_read` Cargo feature, which requires a non-empty
-    /// block pool (`BT > 0`; enforced by `Dispatcher::new`).
-    ///
-    /// A negotiated conformance is fixed for the lifetime of the AA (Green Book
-    /// 9.1.4.7), so this value must not depend on runtime state (free pool slots
-    /// etc.) — only on compile-time configuration.
-    ///
-    /// TODO(client_sap): the offered set should depend on `Settings.client_sap`
-    /// (client level); today every association gets the same conformance. Change
-    /// the signature to take `client_sap`/`&Settings` and use it in the AARQ
-    /// intersection.
-    pub fn supported_conformance(&self) -> Conformance {
-        Conformance::from_bits(ConformanceBits {
-            // `general-glo` / `general-ded` ciphering (Green Book 9.2.7.2.4.7).
-            general_protection: cfg!(feature = "hls-gmac"),
-            // TODO(gbt, low priority): general block transfer (Green Book 9.4.6.13)
-            // as an optional `gbt` Cargo feature; then this bit becomes
-            // `cfg!(feature = "gbt")`. GBT is block-oriented, so it does NOT require a
-            // 64 KiB buffer: one block fits `rx`/`tx`, the procedure state is a window
-            // + BN/BNA (Table 88), and the reassembled APDU is capped by a configurable
-            // `GBT_MAX_APDU`, not by the u16 maximum. Start with outgoing GET responses
-            // (windowed encoders already exist). For ciphered AAs either add streaming
-            // AES-GCM (protection is applied to the whole APDU before fragmentation) or
-            // keep GBT off. Current mechanism: service-specific bit 11, see
-            // `doc/block_transfer.md`.
-            general_block_transfer: false,
-            // SN-referencing only.
-            read: false,
-            write: false,
-            unconfirmed_write: false,
-            // Not implemented.
-            delta_value_encoding: false,
-            attribute0_supported_with_set: false,
-            priority_mgmt_supported: false,
-            // `logical_name` (attribute 0) is readable for every visible object.
-            attribute0_supported_with_get: true,
-            // `Get-Response-With-Datablock` / `Get-Request-Next` (Cargo feature).
-            block_transfer_with_get_or_read: cfg!(feature = "block_transfer_with_get_or_read"),
-            // SET/ACTION block transfer and list/multiple-reference requests are not
-            // implemented (`RequestError::NotSupported`), so they are not advertised.
-            block_transfer_with_set_or_write: false,
-            block_transfer_with_action: false,
-            multiple_references: false,
-            information_report: false,
-            data_notification: false,
-            access: false,
-            parameterized_access: false,
-            get: true,
-            set: true,
-            selective_access: false,
-            event_notification: false,
-            action: true,
-        })
-    }
-
-    /// Attach the method registry (resolved with [`merge_methods`] against the
-    /// same object catalog). Without it ACTION requests return
-    /// `ObjectUndefined` and `object_list` advertises no methods.
-    pub fn with_methods(mut self, methods: &'static [MethodDesc]) -> Self {
-        self.methods = methods;
-        self
     }
 
     /// Binary search of a method descriptor by key `(object index, number)`.
@@ -2433,80 +3096,382 @@ impl<const N: usize> LogicalDevice<N> {
             .map(|i| self.methods[i])
     }
 
-    /// Set the server's own HDLC address for the optical channel (before accepting connections).
-    #[cfg(feature = "optical")]
-    pub fn set_hdlc_address(&mut self, address: u16) {
-        self.optical_pool.set_address(address);
-    }
-
-    /// Current global security keys (Security setup security material).
+    /// Current security keys of the primary Security setup (security material).
     pub fn security_keys(&self) -> SecurityKeys {
-        self.security_keys
+        self.security.primary().keys
     }
 
-    /// Replace the global security keys — initial provisioning, NVM restore at
-    /// startup, or tests. Runtime changes go through the `key_transfer` method
-    /// (which must also persist to NVM; see the `security_keys` field TODO).
-    pub fn set_security_keys(&mut self, keys: SecurityKeys) {
+    /// Replace the primary Security setup's keys — initial provisioning, NVM
+    /// restore at startup, or tests. Runtime changes go through the `key_transfer`
+    /// method (which also persists to NVM).
+    pub fn set_security_keys(&mut self, mut keys: SecurityKeys) {
         // A new key starts a new invocation-counter sequence on both ends
         // (9.2.3.3.7.3) — but only if the key really changed: re-provisioning the
         // same value must not rewind the counters (IV reuse).
         #[cfg(feature = "hls-gmac")]
-        let glo_rekeyed =
-            keys.guek != self.security_keys.guek || keys.gak != self.security_keys.gak;
-        self.security_keys = keys;
+        let glo_rekeyed = {
+            let slot = self.security.primary_mut();
+            let rekeyed = keys.guek != slot.keys.guek || keys.gak != slot.keys.gak;
+            slot.keys = keys;
+            if rekeyed {
+                slot.glo_client_ic = 0;
+                slot.glo_server_ic = 0;
+                slot.glo_server_reserved = 0;
+            }
+            rekeyed
+        };
+        #[cfg(not(feature = "hls-gmac"))]
+        {
+            self.security.primary_mut().keys = keys;
+        }
+        #[cfg(feature = "hls-gmac")]
+        self.save_security_keys(0);
         #[cfg(feature = "hls-gmac")]
         if glo_rekeyed {
-            self.client_glo_ic = 0;
-            self.server_glo_ic = 0;
-            self.save_invocation_counters();
+            let _ = self.save_invocation_counters(0);
         }
+        // The caller's copy is no longer needed: do not leave key material on the
+        // stack.
+        keys.wipe();
     }
 
-    /// Attach a non-volatile backend for the GUEK invocation counters and the
-    /// offset of the [`NVM_IC_LEN`]-byte record. Call
-    /// [`Self::load_invocation_counters`] once at startup, before serving.
+    /// Attach the **hot** NVM backend for the GUEK invocation counters (written
+    /// on every protected APDU / HLS step). Each provisioned setup gets a
+    /// [`NVM_IC_LEN`]-byte record at `offset + slot * NVM_IC_LEN` (room for
+    /// `MAX_SECURITY_SETUPS` slots). Call [`Self::load_invocation_counters`] once
+    /// at startup, before serving.
     ///
-    /// Without a backend the counters stay RAM-only (see the `server_glo_ic` TODO).
+    /// Keep it on a different flash region/device from [`Self::set_nvm_keys`]:
+    /// the counters are rewritten frequently, the keys rarely.
     #[cfg(feature = "hls-gmac")]
-    pub fn set_nvm(&mut self, nvm: &'static mut dyn Nvm, ic_offset: usize) {
-        self.nvm = Some(nvm);
-        self.nvm_ic_offset = ic_offset;
+    pub fn set_nvm_ic(&mut self, nvm: &'static mut dyn Nvm, offset: usize) {
+        self.nvm_ic = Some(NvmRegion { nvm, offset });
     }
 
-    /// Restore the persisted GUEK invocation counters (server IV counter and the
-    /// lowest acceptable client counter). A blank/uninitialised record leaves
-    /// them at 0.
+    /// Attach the **cold** NVM backend for the Security-setup key material
+    /// (written only on provisioning / `key_transfer`). Each provisioned setup
+    /// gets a [`NVM_KEY_LEN`]-byte record at `offset + slot * NVM_KEY_LEN`. Call
+    /// [`Self::load_security_keys`] once at startup — after the
+    /// [`Self::set_security_keys`] defaults, before
+    /// [`Self::load_invocation_counters`].
+    ///
+    /// Without this call the keys stay RAM-only.
+    #[cfg(feature = "hls-gmac")]
+    pub fn set_nvm_keys(&mut self, nvm: &'static mut dyn Nvm, offset: usize) {
+        self.nvm_keys = Some(NvmRegion { nvm, offset });
+    }
+
+    /// Restore the persisted GUEK invocation counters of every provisioned
+    /// setup (server IV counter and lowest acceptable client counter). A
+    /// blank/uninitialised record leaves the counters at 0.
     #[cfg(feature = "hls-gmac")]
     pub fn load_invocation_counters(&mut self) -> Result<(), Error> {
-        let Some(nvm) = self.nvm.as_deref_mut() else {
+        let Some(region) = self.nvm_ic.as_mut() else {
             return Ok(());
         };
-        let mut rec = [0u8; NVM_IC_LEN];
-        nvm.load(self.nvm_ic_offset, &mut rec)?;
-        if rec[..4] == NVM_IC_MAGIC {
-            self.server_glo_ic = u32::from_be_bytes([rec[4], rec[5], rec[6], rec[7]]);
-            self.client_glo_ic = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]);
+        let base = region.offset;
+        for slot in 0..self.security.slots.len() {
+            // Unprovisioned slots have no persistent record.
+            if self.security.slots[slot].obis.is_none() {
+                continue;
+            }
+            let mut rec = [0u8; NVM_IC_LEN];
+            region.nvm.load(base + slot * NVM_IC_LEN, &mut rec)?;
+            if rec[..4] == NVM_IC_MAGIC {
+                let state = &mut self.security.slots[slot];
+                let reserved = u32::from_be_bytes([rec[4], rec[5], rec[6], rec[7]]);
+                // The persisted server value is a high-water mark: start there, so
+                // no IV used before a crash is reused (GB 9.2.3.3.7.3).
+                state.glo_server_ic = reserved;
+                state.glo_server_reserved = reserved;
+                state.glo_client_ic = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]);
+            }
         }
         Ok(())
     }
 
-    /// Persist the GUEK counters (`server_glo_ic`, `client_glo_ic`).
+    /// Persist the GUEK counters of `slot` to the **hot** region.
     ///
-    /// No-op without an NVM backend. Errors are ignored: a failed counter write
-    /// must not break the APDU processing; the next change retries. (With a
-    /// forward-window batching this becomes a rare event — see the field TODO.)
+    /// The record stores the server **high-water mark** (`glo_server_reserved`) and
+    /// the current client IC. It is written when the reservation is extended (see
+    /// [`Self::next_glo_ic`]), on a key reset, and on
+    /// [`Self::persist_invocation_counters`] — not on every protected APDU.
+    /// The record is [`NVM_IC_LEN`] bytes at `offset + slot * NVM_IC_LEN`.
+    /// No-op without [`Self::set_nvm_ic`]. Errors are ignored: a failed counter
+    /// write must not break APDU processing; the next change retries.
     #[cfg(feature = "hls-gmac")]
-    fn save_invocation_counters(&mut self) {
-        let Some(nvm) = self.nvm.as_deref_mut() else {
-            return;
+    fn save_invocation_counters(&mut self, slot: usize) -> bool {
+        let Some(region) = self.nvm_ic.as_mut() else {
+            return true;
         };
+        let state = &self.security.slots[slot];
         let mut rec = [0u8; NVM_IC_LEN];
         rec[..4].copy_from_slice(&NVM_IC_MAGIC);
-        rec[4..8].copy_from_slice(&self.server_glo_ic.to_be_bytes());
-        rec[8..12].copy_from_slice(&self.client_glo_ic.to_be_bytes());
-        if nvm.save(self.nvm_ic_offset, &rec).is_ok() {
-            let _ = nvm.commit();
+        rec[4..8].copy_from_slice(&state.glo_server_reserved.to_be_bytes());
+        rec[8..12].copy_from_slice(&state.glo_client_ic.to_be_bytes());
+        let offset = region.offset + slot * NVM_IC_LEN;
+        region.nvm.save(offset, &rec).is_ok() && region.nvm.commit().is_ok()
+    }
+
+    /// Persist the counters of every provisioned setup with their **exact**
+    /// current values (client IC, and the server IC as the reservation mark).
+    ///
+    /// Call on graceful shutdown: the hot path batches writes via
+    /// [`SERVER_IC_RESERVE_WINDOW`], so the persisted client IC may be a few
+    /// frames behind until this runs.
+    #[cfg(feature = "hls-gmac")]
+    pub fn persist_invocation_counters(&mut self) {
+        for slot in 0..self.security.slots.len() {
+            if self.security.slots[slot].obis.is_none() {
+                continue;
+            }
+            self.security.slots[slot].glo_server_reserved = self.security.slots[slot].glo_server_ic;
+            let _ = self.save_invocation_counters(slot);
+        }
+    }
+
+    /// Restore the persisted key material of every provisioned setup from the
+    /// **cold** region. A blank/uninitialised record leaves the RAM keys
+    /// untouched.
+    ///
+    /// The keys are assigned directly; the invocation counters are restored
+    /// separately by [`Self::load_invocation_counters`] (call it afterwards).
+    #[cfg(feature = "hls-gmac")]
+    pub fn load_security_keys(&mut self) -> Result<(), Error> {
+        let Some(region) = self.nvm_keys.as_mut() else {
+            return Ok(());
+        };
+        let base = region.offset;
+        for slot in 0..self.security.slots.len() {
+            if self.security.slots[slot].obis.is_none() {
+                continue;
+            }
+            let mut rec = [0u8; NVM_KEY_LEN];
+            region.nvm.load(base + slot * NVM_KEY_LEN, &mut rec)?;
+            if rec[..4] == NVM_KEY_MAGIC {
+                let keys = &mut self.security.slots[slot].keys;
+                keys.kek.copy_from_slice(&rec[4..20]);
+                keys.guek.copy_from_slice(&rec[20..36]);
+                keys.gbek.copy_from_slice(&rec[36..52]);
+                keys.gak.copy_from_slice(&rec[52..68]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Persist the key material of `slot` to the **cold** region.
+    ///
+    /// The record is [`NVM_KEY_LEN`] bytes at `offset + slot * NVM_KEY_LEN`.
+    /// No-op without [`Self::set_nvm_keys`]. Errors are ignored (best effort):
+    /// the in-RAM keys are already committed.
+    #[cfg(feature = "hls-gmac")]
+    fn save_security_keys(&mut self, slot: usize) {
+        let Some(region) = self.nvm_keys.as_mut() else {
+            return;
+        };
+        let keys = &self.security.slots[slot].keys;
+        let mut rec = [0u8; NVM_KEY_LEN];
+        rec[..4].copy_from_slice(&NVM_KEY_MAGIC);
+        rec[4..20].copy_from_slice(&keys.kek);
+        rec[20..36].copy_from_slice(&keys.guek);
+        rec[36..52].copy_from_slice(&keys.gbek);
+        rec[52..68].copy_from_slice(&keys.gak);
+        let offset = region.offset + slot * NVM_KEY_LEN;
+        if region.nvm.save(offset, &rec).is_ok() {
+            let _ = region.nvm.commit();
+        }
+    }
+
+    /// Attach the NVM backend for `Persistent` attributes.
+    ///
+    /// Each persistent RAM slot gets a fixed `slot_len`-byte record at
+    /// `offset + slot * slot_len`; `slot_len` must be at least
+    /// [`NVM_ATTR_HEADER`] plus the largest encoded value of any persistent
+    /// attribute (the tail is zero padding). Call [`Self::load_persistent`] once
+    /// at startup, after the RAM defaults are installed, and
+    /// [`Self::flush_persistent`] periodically / on graceful shutdown. Without
+    /// this call persistent values stay RAM-only.
+    pub fn set_nvm_persistent(
+        &mut self,
+        nvm: &'static mut dyn Nvm,
+        offset: usize,
+        slot_len: usize,
+    ) {
+        debug_assert!(
+            slot_len >= NVM_ATTR_HEADER,
+            "persistent slot_len must fit the record header"
+        );
+        self.nvm_attrs = Some(PersistentRegion {
+            nvm,
+            offset,
+            slot_len,
+        });
+    }
+
+    /// Restore every `Persistent` attribute from NVM into its RAM slot.
+    ///
+    /// A blank, mis-sized, magic-less or CRC-invalid record is skipped, so the
+    /// attribute keeps its factory default (installed before this call).
+    /// `scratch` is caller storage of at least the attached `slot_len`; it is
+    /// reused for every record and not needed afterwards.
+    pub fn load_persistent(&mut self, scratch: &mut [u8]) -> Result<(), Error> {
+        let Some(region) = self.nvm_attrs.as_ref() else {
+            return Ok(());
+        };
+        let slot_len = region.slot_len;
+        let offset = region.offset;
+        if slot_len < NVM_ATTR_HEADER || scratch.len() < slot_len {
+            return Err(Error::Storage("persistent scratch too small"));
+        }
+
+        for slot in 0..self.mutable.len() {
+            if !self.is_persistent_slot(slot) || self.mutable[slot].is_none() {
+                continue;
+            }
+            {
+                let Some(region) = self.nvm_attrs.as_mut() else {
+                    return Ok(());
+                };
+                region
+                    .nvm
+                    .load(offset + slot * slot_len, &mut scratch[..slot_len])?;
+            }
+
+            let rec = &scratch[..slot_len];
+            if rec[..4] != NVM_ATTR_MAGIC {
+                continue;
+            }
+            let len = usize::from(u16::from_be_bytes([rec[4], rec[5]]));
+            if NVM_ATTR_HEADER + len > slot_len {
+                continue;
+            }
+            let stored_crc = u32::from_be_bytes([rec[6], rec[7], rec[8], rec[9]]);
+            let payload = &rec[NVM_ATTR_HEADER..NVM_ATTR_HEADER + len];
+            if crc32(payload) != stored_crc {
+                continue;
+            }
+
+            let Some(codec) = self.mutable[slot].as_deref_mut() else {
+                continue;
+            };
+            let mut reader = Reader::new(payload);
+            let mut arena_storage = [core::mem::MaybeUninit::uninit(); NVM_ATTR_ARENA];
+            let mut arena = Arena::new(&mut arena_storage);
+            let Ok(value) = Data::get(&mut reader, &mut arena) else {
+                continue;
+            };
+            // A shape mismatch (older firmware, garbage) is treated like a corrupt
+            // record: keep the factory default instead of aborting the whole load.
+            let _ = codec.assign(&value);
+        }
+
+        // Freshly restored values match NVM: nothing to flush.
+        self.attrs_dirty = [0; NVM_DIRTY_WORDS];
+        self.attrs_dirty_all = false;
+        Ok(())
+    }
+
+    /// Persist the `Persistent` attributes changed since the last flush.
+    ///
+    /// Only dirty slots are encoded (into `scratch`, which must be at least the
+    /// attached `slot_len`); all records are written, then a **single**
+    /// [`Nvm::commit`] durably finalizes the batch. A no-op when nothing changed
+    /// or no backend is attached. Errors leave the dirty bits set so the next
+    /// call retries.
+    pub fn flush_persistent(&mut self, scratch: &mut [u8]) -> Result<(), Error> {
+        let Some(region) = self.nvm_attrs.as_ref() else {
+            return Ok(());
+        };
+        let slot_len = region.slot_len;
+        let offset = region.offset;
+        if slot_len < NVM_ATTR_HEADER || scratch.len() < slot_len {
+            return Err(Error::Storage("persistent scratch too small"));
+        }
+        if !self.any_persistent_dirty() {
+            return Ok(());
+        }
+
+        let mut wrote = false;
+        for slot in 0..self.mutable.len() {
+            if !self.is_persistent_slot(slot) || !self.is_persistent_dirty(slot) {
+                continue;
+            }
+            let Some(codec) = self.mutable[slot].as_deref() else {
+                continue;
+            };
+
+            let len = {
+                let mut b = ByteBuffer::new(&mut scratch[NVM_ATTR_HEADER..slot_len]);
+                codec
+                    .put(&mut b)
+                    .map_err(|_| Error::Storage("persistent value too large"))?
+            };
+            let stored_crc = crc32(&scratch[NVM_ATTR_HEADER..NVM_ATTR_HEADER + len]);
+            scratch[..4].copy_from_slice(&NVM_ATTR_MAGIC);
+            scratch[4..6].copy_from_slice(&(len as u16).to_be_bytes());
+            scratch[6..10].copy_from_slice(&stored_crc.to_be_bytes());
+
+            // Persist only the used prefix (header + payload): the record header
+            // carries the length, so the padded tail need not be written (less
+            // wear / write time on flash).
+            let record_len = NVM_ATTR_HEADER + len;
+            let Some(region) = self.nvm_attrs.as_mut() else {
+                return Ok(());
+            };
+            region
+                .nvm
+                .save(offset + slot * slot_len, &scratch[..record_len])?;
+            wrote = true;
+        }
+
+        if wrote {
+            let Some(region) = self.nvm_attrs.as_mut() else {
+                return Ok(());
+            };
+            region.nvm.commit()?;
+            self.clear_persistent_dirty();
+        }
+        Ok(())
+    }
+
+    /// Whether the RAM `slot` backs any `Persistent` attribute.
+    fn is_persistent_slot(&self, slot: usize) -> bool {
+        self.attrs
+            .iter()
+            .any(|d| matches!(d.kind, RomKind::Persistent(s) if s as usize == slot))
+    }
+
+    /// Whether persistent `slot` changed since the last flush. A slot index
+    /// outside the bitmap (`>= NVM_DIRTY_BITS`) is covered by `dirty_all`.
+    fn is_persistent_dirty(&self, slot: usize) -> bool {
+        if self.attrs_dirty_all {
+            return true;
+        }
+        if slot >= NVM_DIRTY_BITS {
+            return false;
+        }
+        self.attrs_dirty[slot / 64] & (1u64 << (slot % 64)) != 0
+    }
+
+    /// Whether any persistent slot is dirty.
+    fn any_persistent_dirty(&self) -> bool {
+        self.attrs_dirty_all || self.attrs_dirty.iter().any(|&word| word != 0)
+    }
+
+    /// Clear the whole dirty bitmap after a successful flush/load.
+    fn clear_persistent_dirty(&mut self) {
+        self.attrs_dirty = [0; NVM_DIRTY_WORDS];
+        self.attrs_dirty_all = false;
+    }
+
+    /// Record that the persistent RAM `slot` changed (SET is the only writer of
+    /// `Persistent` attributes). Slots beyond the bitmap force a full flush.
+    fn mark_persistent_dirty(&mut self, slot: u16) {
+        let slot = slot as usize;
+        if slot < NVM_DIRTY_BITS {
+            self.attrs_dirty[slot / 64] |= 1u64 << (slot % 64);
+        } else {
+            self.attrs_dirty_all = true;
         }
     }
 
@@ -2515,7 +3480,7 @@ impl<const N: usize> LogicalDevice<N> {
     /// exposed as an object — the client learns it from the security header.
     #[cfg(feature = "hls-gmac")]
     pub fn server_invocation_counter(&self) -> u32 {
-        self.server_glo_ic
+        self.security.primary().glo_server_ic
     }
 
     /// Current GUEK **client** (received) invocation counter: the lowest value the
@@ -2523,45 +3488,37 @@ impl<const N: usize> LogicalDevice<N> {
     /// "Invocation counter" object `0-b-43-1-e-255`.
     #[cfg(feature = "hls-gmac")]
     pub fn client_invocation_counter(&self) -> u32 {
-        self.client_glo_ic
-    }
-
-    /// Seed the PRNG used for the HLS `StoC` (pass it a hardware entropy value).
-    ///
-    /// See the `rng` field TODO: the built-in xorshift is not a CSPRNG.
-    #[cfg(feature = "hls-gmac")]
-    pub fn set_entropy(&mut self, seed: u32) {
-        self.rng = if seed == 0 { 0x9E37_79B9 } else { seed };
+        self.security.primary().glo_client_ic
     }
 
     /// Next server invocation counter value for GUEK (`glo-*` responses and the
-    /// AARE `glo-initiateResponse`).
+    /// AARE `glo-initiateResponse`) of the given Security setup slot.
     ///
     /// `None` when the counter is exhausted (`u32::MAX`): Green Book 9.2.3.3.7.3 —
     /// further encryption must fail and the counter must **not** be incremented
     /// (wrapping would reuse the IV and break AES-GCM). Re-establish the key to
     /// reset the counter to 0.
     #[cfg(all(feature = "hls-gmac", any(feature = "tcp", feature = "ble")))]
-    fn next_glo_ic(&mut self) -> Option<u32> {
-        let next = self.server_glo_ic.checked_add(1)?;
-        self.server_glo_ic = next;
-        self.save_invocation_counters();
-        Some(next)
-    }
-
-    /// Fill `out` with pseudo-random bytes (see the `rng` field TODO).
-    #[cfg(all(feature = "hls-gmac", any(feature = "tcp", feature = "ble")))]
-    fn fill_random(&mut self, out: &mut [u8]) {
-        for chunk in out.chunks_mut(4) {
-            let mut x = self.rng;
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            self.rng = x;
-            let bytes = x.to_be_bytes();
-            let n = chunk.len();
-            chunk.copy_from_slice(&bytes[..n]);
+    fn next_glo_ic(&mut self, slot: usize) -> Option<u32> {
+        let next = {
+            let state = self.security.get_mut(slot);
+            let next = state.glo_server_ic.checked_add(1)?;
+            state.glo_server_ic = next;
+            next
+        };
+        // Reserve ahead *before* this IV is used: on a crash the counter restarts
+        // at the reserved value, skipping forward instead of reusing the IV.
+        if next > self.security.get(slot).glo_server_reserved {
+            let reserved = next.saturating_add(SERVER_IC_RESERVE_WINDOW);
+            self.security.get_mut(slot).glo_server_reserved = reserved;
+            // The reservation must be durable *before* the IV is used; otherwise a
+            // reboot could load an older mark and reuse it (GB 9.2.3.3.7.3).
+            // Fail closed: do not hand out the IV if persistence failed.
+            if !self.save_invocation_counters(slot) {
+                return None;
+            }
         }
+        Some(next)
     }
 
     /// Object index in the OBIS-sorted catalog (binary search).
@@ -2647,7 +3604,7 @@ impl<const N: usize> LogicalDevice<N> {
         match desc.kind {
             RomKind::Static(slot) => Some(self.codecs[slot as usize]),
             RomKind::Dynamic(slot) | RomKind::Persistent(slot) => {
-                self.mutable[slot as usize].as_deref()
+                self.mutable.get(slot as usize).and_then(|c| c.as_deref())
             }
             RomKind::Computed => None,
         }
@@ -2673,9 +3630,9 @@ impl<const N: usize> LogicalDevice<N> {
 
     /// `security_policy` of the chosen association (Table 34 bitmask): reads the
     /// `security_policy` codec (attr 2) of the same Security setup as
-    /// [`Self::security_suite`]. The default catalog has a `Static(0)`; an
-    /// application may supply its own codec (e.g. `Persistent` once
-    /// `security_activate` is implemented). `0` when the chain does not resolve.
+    /// [`Self::security_suite`]. The default catalog stores it in the
+    /// `Persistent` RAM slot 1 (changed only by the `security_activate` method);
+    /// `0` when the chain does not resolve.
     #[cfg(all(any(feature = "tcp", feature = "ble"), feature = "hls-gmac"))]
     fn security_policy(&self, assoc_idx: u8) -> u8 {
         self.security_setup_reference(assoc_idx)
@@ -2728,9 +3685,11 @@ impl<const N: usize> LogicalDevice<N> {
         if policy & security_policy_bits::ENCRYPTED_REQUEST != 0 && !enc {
             return Some(AcseServiceUser::AuthenticationFailure);
         }
-        // TODO: digitally-signed request (bit 4) — general-signing on the
-        // InitiateRequest is not implemented; a policy requiring it should fail
-        // closed once signing is supported.
+        // Digital signing of the InitiateRequest is not implemented yet; a
+        // policy that requires it fails closed.
+        if policy & security_policy_bits::DIGITALLY_SIGNED_REQUEST != 0 {
+            return Some(AcseServiceUser::AuthenticationFailure);
+        }
         None
     }
 
@@ -3029,7 +3988,7 @@ impl<const N: usize> LogicalDevice<N> {
             ComputedKind::ServerSystemTitle => 10,
             // double-long-unsigned: tag + 4 octets.
             #[cfg(feature = "hls-gmac")]
-            ComputedKind::ClientGloInvocationCounter => 5,
+            ComputedKind::ClientGloInvocationCounter(_) => 5,
         })
     }
 
@@ -3050,9 +4009,9 @@ impl<const N: usize> LogicalDevice<N> {
             )
             .put(buf),
             ComputedKind::DefaultXdlmsContextInfo => {
-                default_xdlms_context_info(ctx, self.supported_conformance()).put(buf)
+                default_xdlms_context_info(ctx, SERVER_CONFORMANCE).put(buf)
             }
-            ComputedKind::AssociationStatus => association_status(ctx.state).put(buf),
+            ComputedKind::AssociationStatus => association_status(ctx.state.assoc()).put(buf),
             ComputedKind::DefaultAssociationStatus => AssociationStatus::NonAssociated.put(buf),
             ComputedKind::LogicalName(obis) => Data::OctetString(&obis.bytes).put(buf),
             ComputedKind::ApplicationContext(app) => {
@@ -3081,8 +4040,9 @@ impl<const N: usize> LogicalDevice<N> {
                 Data::OctetString(&title[..]).put(buf)
             }
             #[cfg(feature = "hls-gmac")]
-            ComputedKind::ClientGloInvocationCounter => {
-                Data::DoubleLongUnsigned(self.client_glo_ic).put(buf)
+            ComputedKind::ClientGloInvocationCounter(obis) => {
+                let slot = self.security.invocation_counter_slot(&obis).unwrap_or(0);
+                Data::DoubleLongUnsigned(self.security.slots[slot].glo_client_ic).put(buf)
             }
         }
     }
@@ -3300,23 +4260,20 @@ impl<const N: usize> LogicalDevice<N> {
     /// `application_context_name` (Association LN attr 4).
     ///
     /// The current/base association reports the negotiated context. A foreign
-    /// association has no session, so ciphering is inferred from its
-    /// `security_setup_reference` (attr 9): present and readable for its SAP →
-    /// LN with ciphering, otherwise LN without ciphering.
+    /// association has no session, so it reports its **configured** context (stored
+    /// on the [`AssociationLn`] instance — the pre-existing context it references).
     fn association_app_context(&self, ctx: &Settings, obis: &ObisCode) -> ApplicationContextName {
         if *obis == ASSOC_LN_BASE_OBIS || Some(*obis) == self.assoc_obis(ctx.assoc_idx) {
             return ctx.app_context;
         }
-        let sap = self.association_sap(ctx, obis);
         let Some(index) = self.object_index(obis) else {
             return ApplicationContextName::LogicalNameNoCiphering;
         };
-        match self.attr(index, ATTR_SECURITY_SETUP_REFERENCE) {
-            Some(desc) if matches!(desc.access.for_sap(sap), Some(m) if m != AttributeAccessMode::NoAccess) => {
-                ApplicationContextName::LogicalNameCiphering
-            }
-            _ => ApplicationContextName::LogicalNameNoCiphering,
-        }
+        self.objects
+            .get(index as usize)
+            .and_then(|obj| obj.as_any().downcast_ref::<AssociationLn>())
+            .map(|assoc| assoc.application_context())
+            .unwrap_or(ApplicationContextName::LogicalNameNoCiphering)
     }
 
     /// Registered attributes of the object at `index` (in attribute_id order).
@@ -3369,6 +4326,34 @@ impl<const N: usize> LogicalDevice<N> {
             .attr_codec(assoc_idx, ATTR_SECURITY_SETUP_REFERENCE)?
             .octet_string()?;
         ObisCode::from_logical_name(bytes).ok()
+    }
+
+    /// Slot index of the Security setup referenced by the association at
+    /// `assoc_idx`, when the reference resolves to a **provisioned** slot.
+    #[cfg(any(feature = "tcp", feature = "ble"))]
+    fn resolve_security_slot(&self, assoc_idx: u8) -> Option<usize> {
+        let obis = self.security_setup_reference(assoc_idx)?;
+        self.security.resolve(&obis)
+    }
+
+    /// Slot used for the AA's GUEK state: the referenced setup when it resolves,
+    /// else the device-wide primary slot. Ciphering AAs are required to resolve
+    /// (checked in [`Self::process_aarq`]); the fallback keeps HLS/LLS AAs that
+    /// have no `security_setup_reference` on the global keys as before.
+    #[cfg(any(feature = "tcp", feature = "ble"))]
+    fn security_slot(&self, assoc_idx: u8) -> usize {
+        self.resolve_security_slot(assoc_idx).unwrap_or(0)
+    }
+
+    /// The Association LN instance mapped to `client_address` (its `client_SAP`):
+    /// catalog index and SAP. `None` for an unknown client address.
+    #[cfg(any(feature = "tcp", feature = "ble"))]
+    fn assoc_for_client(&self, client_address: u16) -> Option<(u8, u8)> {
+        self.objects.iter().enumerate().find_map(|(idx, obj)| {
+            let assoc = obj.as_any().downcast_ref::<AssociationLn>()?;
+            let sap = assoc.client_sap()?;
+            (u16::from(sap) == client_address).then_some((idx as u8, sap))
+        })
     }
 
     /// Whether the object at catalog `index` exposes anything to the client level
@@ -3430,8 +4415,10 @@ impl<const N: usize> LogicalDevice<N> {
         }
         match desc.kind {
             RomKind::Static(slot) => Ok(GetValue::Codec(self.codecs[slot as usize])),
-            RomKind::Dynamic(slot) | RomKind::Persistent(slot) => self.mutable[slot as usize]
-                .as_deref()
+            RomKind::Dynamic(slot) | RomKind::Persistent(slot) => self
+                .mutable
+                .get(slot as usize)
+                .and_then(|c| c.as_deref())
                 .map(GetValue::Codec)
                 .ok_or(DataAccessResult::ReadWriteDenied),
             // Computed value (`xDLMS_context_info`): O(1) match. The current
@@ -3474,9 +4461,9 @@ impl<const N: usize> LogicalDevice<N> {
                     Ok(GetValue::Computed(ComputedKind::ServerSystemTitle))
                 }
                 #[cfg(feature = "hls-gmac")]
-                (ClassId::Data, 2, o) if o == INVOCATION_COUNTER_OBIS => {
-                    Ok(GetValue::Computed(ComputedKind::ClientGloInvocationCounter))
-                }
+                (ClassId::Data, 2, o) if is_invocation_counter_obis(o) => Ok(GetValue::Computed(
+                    ComputedKind::ClientGloInvocationCounter(o),
+                )),
                 _ => Err(DataAccessResult::ReadWriteDenied),
             },
         }
@@ -3500,8 +4487,14 @@ impl<const N: usize> LogicalDevice<N> {
                 if !desc.access.can_write(ctx) {
                     return Err(DataAccessResult::ScopeOfAccessViolated);
                 }
-                let codec = self.mutable[slot as usize]
-                    .as_deref_mut()
+                // The SET is the only writer of a `Persistent` attribute: flag it
+                // for the next batched `flush_persistent` (even if the decode below
+                // fails, an extra rewrite of the same value is harmless).
+                self.mark_persistent_dirty(slot);
+                let codec = self
+                    .mutable
+                    .get_mut(slot as usize)
+                    .and_then(|c| c.as_deref_mut())
                     .ok_or(DataAccessResult::ReadWriteDenied)?;
                 let sink = codec
                     .stream_sink()
@@ -3522,8 +4515,10 @@ impl<const N: usize> LogicalDevice<N> {
         let desc = self.attr(index, key.attribute_id).ok_or(Error::NotFound)?;
         match desc.kind {
             RomKind::Dynamic(slot) => {
-                let codec = self.mutable[slot as usize]
-                    .as_deref_mut()
+                let codec = self
+                    .mutable
+                    .get_mut(slot as usize)
+                    .and_then(|c| c.as_deref_mut())
                     .ok_or(Error::NotFound)?;
                 codec.assign(data)?;
                 Ok(())
@@ -3532,117 +4527,19 @@ impl<const N: usize> LogicalDevice<N> {
         }
     }
 
-    /// Number of concurrent sessions the server supports.
+    /// Number of concurrent sessions configured for this logical device.
+    ///
+    /// The physical connection limit is enforced by the device-level
+    /// [`ConnectionManager`].
     #[cfg(any(feature = "optical", feature = "tcp", feature = "ble"))]
     pub const fn capacity(&self) -> usize {
         N
     }
 
-    /// Create a session for a new connection and attach it to this server: takes
-    /// a transport slot and returns a [`Session`]. The session (with `rx`/`tx`
-    /// buffers) belongs to the caller, so channel I/O does not require
-    /// `&mut LogicalDevice`.
-    ///
-    /// This is the single-server shortcut. With several servers sharing one
-    /// physical input, create an unbound session with [`Session::new`] and call
-    /// [`Self::attach`] after routing the first WPDU (see `Dispatcher`).
-    ///
-    /// `A` is the number of association slots to allocate (default
-    /// [`ASSOC_SLOTS`]): pass a smaller value to save RAM when the connection
-    /// needs fewer concurrent AAs.
-    #[cfg(any(feature = "optical", feature = "tcp", feature = "ble"))]
-    pub fn on_connect<const A: usize>(&mut self, media: Media) -> Result<Session<A>, Error> {
-        let mut session = Session::new(media, TransportRef::Unbound);
-        let dest = match media {
-            #[cfg(feature = "optical")]
-            Media::Optical => self.optical_pool.address(),
-            #[cfg(any(feature = "tcp", feature = "ble"))]
-            _ => self.server_sap,
-        };
-        self.attach(&mut session, dest, 0)?;
-        Ok(session)
-    }
-
-    /// Attach an unbound [`Session`] to this server (B2: after routing the first
-    /// WPDU by `destination wPort` / HDLC address).
-    ///
-    /// `dest` — the frame's destination address (our wPort for the wrapper, our
-    /// HDLC address for the optical port); `client` — the client wPort (wrapper
-    /// only, unused for HDLC).
-    ///
-    /// Validates the address, takes one slot of this server's media counter
-    /// (`tcp_pool` / `ble_pool` / `optical_pool`), fills [`Session::transport_ref`]
-    /// and sets [`Session::server_sap`] (the server id).
-    ///
-    /// Errors: [`Error::ForeignAddress`] — the frame is not ours;
-    /// [`Error::NoSlot`] — this server is full; [`Error::AlreadyBound`] — the
-    /// session already belongs to a different server (attaching twice to the same
-    /// server is a no-op).
-    ///
-    /// TODO(hdlc): on a shared bus every frame carries its own address, so a
-    /// multi-server HDLC port needs a session table keyed by the frame address;
-    /// for now the first frame binds the whole optical port to one server.
-    #[cfg(any(feature = "optical", feature = "tcp", feature = "ble"))]
-    pub fn attach<const A: usize>(
-        &mut self,
-        session: &mut Session<A>,
-        dest: u16,
-        client: u16,
-    ) -> Result<(), Error> {
-        // The wrapper ports the client wPort into the session; the optical frame
-        // has no client wPort.
-        #[cfg(feature = "optical")]
-        let _ = client;
-        if session.is_bound() {
-            return if session.server_sap() == self.server_sap {
-                Ok(())
-            } else {
-                Err(Error::AlreadyBound)
-            };
-        }
-        let transport_ref = match session.media() {
-            #[cfg(feature = "optical")]
-            Media::Optical => {
-                if dest != self.optical_pool.address() {
-                    return Err(Error::ForeignAddress);
-                }
-                self.optical_pool.alloc().ok_or(Error::NoSlot)?;
-                TransportRef::Hdlc(HdlcState::new(self.optical_pool.address()))
-            }
-            #[cfg(feature = "tcp")]
-            Media::Tcp => {
-                if dest != self.server_sap {
-                    return Err(Error::ForeignAddress);
-                }
-                self.tcp_pool.alloc().ok_or(Error::NoSlot)?;
-                TransportRef::Wrapper(Wrapper::new(self.server_sap, client))
-            }
-            #[cfg(feature = "ble")]
-            Media::Ble => {
-                if dest != self.server_sap {
-                    return Err(Error::ForeignAddress);
-                }
-                self.ble_pool.alloc().ok_or(Error::NoSlot)?;
-                TransportRef::Wrapper(Wrapper::new(self.server_sap, client))
-            }
-        };
-        session.transport_ref = transport_ref;
-        session.server_sap = self.server_sap;
-        Ok(())
-    }
-
-    /// Release the transport slot when the connection closes.
-    ///
-    /// Note: this cannot tell *which* connection closed, so it does not free the
-    /// global GUEK lock. Use [`LogicalDevice::on_disconnect_session`] when the session
-    /// is available (it also clears the GUEK owner).
-    #[cfg(any(feature = "optical", feature = "tcp", feature = "ble"))]
-    pub fn on_disconnect(&mut self, media: Media) {
-        self.release(media);
-    }
-
-    /// Release the transport slot for `session` and, if this connection owned the
-    /// global GUEK, free it (so the next client may associate).
+    /// Release the per-AA state of `session` (dedicated keys, block transfers,
+    /// HLS handshakes) and, if this connection owned the global GUEK, free it (so
+    /// the next client may associate). The transport slot is released by the
+    /// device-level [`ConnectionManager`] (`Dispatcher::close`).
     /// `pools` must be the same shared instance the AA's slots were taken from.
     #[cfg(any(feature = "optical", feature = "tcp", feature = "ble"))]
     pub fn on_disconnect_session<
@@ -3655,56 +4552,28 @@ impl<const N: usize> LogicalDevice<N> {
         session: &Session<A>,
         pools: &mut Pools<D, BT, H>,
     ) {
-        // An unbound session never took a transport slot.
+        // An unbound session never took any slots.
         if !session.is_bound() {
             return;
         }
-        self.release(session.media());
         // Free the per-AA dedicated-key states, block transfers and HLS slots of
         // this connection.
         for s in session.associations.iter().flatten() {
             pools.release_association(s);
         }
         #[cfg(any(feature = "tcp", feature = "ble"))]
-        if self
-            .guek_owner
-            .is_some_and(|o| o.conn == session.associations.as_ptr() as usize)
         {
-            self.guek_owner = None;
-        }
-    }
-
-    /// Serve one connection: on_connect → a loop of APDU exchanges → on_disconnect.
-    ///
-    /// The loop runs until the channel reports an error (peer closed, read timeout,
-    /// ...). Releasing the last AA does **not** end it: Green Book 9.3.3 / 9.4.5.2 —
-    /// an RLRE leaves the supporting protocol layer connected, so another AA may be
-    /// established on the same connection. An idle connection is reaped by the
-    /// channel's own read timeout, not by the release exchange.
-    #[cfg(any(feature = "tcp", feature = "ble"))]
-    pub async fn serve<
-        C: Channel<Frame = Wrapper>,
-        const D: usize,
-        const BT: usize,
-        const H: usize,
-    >(
-        &mut self,
-        media: Media,
-        mut channel: C,
-        pools: &mut Pools<D, BT, H>,
-    ) -> Result<(), Error> {
-        let mut session = self.on_connect(media)?;
-
-        // Serve APDUs (AARQ/AARE, GET/SET, RLRQ/RLRE) until the channel ends.
-        let result = loop {
-            if let Err(e) = self.handle_request(&mut session, &mut channel, pools).await {
-                break Err(e);
+            let conn = session.associations.as_ptr() as usize;
+            for slot in 0..self.security.slots.len() {
+                if self
+                    .security
+                    .guek_owner(slot)
+                    .is_some_and(|o| o.conn == conn)
+                {
+                    self.security.set_guek_owner(slot, None);
+                }
             }
-        };
-
-        // Always release the slot: on timeout/close/error.
-        self.on_disconnect_session(&session, pools);
-        result
+        }
     }
 
     /// Process one already-read WPDU (AARQ, an xDLMS request or RLRQ) — `apdu` is
@@ -3797,7 +4666,7 @@ impl<const N: usize> LogicalDevice<N> {
         // остаётся в `rx` (clear_rx сбрасывает только `pos`, не байты). Для
         // чувствительных данных можно занулять APDU-регион после обработки;
         // пока намеренно не делаем (CPU-затраты).
-        let state = settings.state;
+        let state = settings.state.assoc();
 
         // An AARQ accepted just now takes a free slot; a completed RLRQ frees its own.
         match fresh {
@@ -3818,12 +4687,15 @@ impl<const N: usize> LogicalDevice<N> {
                     pools.release_association(s);
                 }
                 association_release(associations, sap);
-                // Free the global GUEK if this connection's AA at `sap` owned it.
-                if self
-                    .guek_owner
-                    .is_some_and(|o| o.conn == conn_id && o.addr == u16::from(sap))
-                {
-                    self.guek_owner = None;
+                // Free this connection's GUEK owners (one per setup slot).
+                for slot in 0..self.security.slots.len() {
+                    if self
+                        .security
+                        .guek_owner(slot)
+                        .is_some_and(|o| o.conn == conn_id && o.addr == u16::from(sap))
+                    {
+                        self.security.set_guek_owner(slot, None);
+                    }
                 }
             }
             _ => {}
@@ -3876,8 +4748,40 @@ impl<const N: usize> LogicalDevice<N> {
         };
         // The response is written to tx; the return value decides whether it is sent.
         // `None` — no reply at all: the APDU is dropped (or the AA is unconfirmed).
-        let apdu_len: Option<usize> = match (tag.class, tag.number, tag.constructed, settings.state)
-        {
+        // Protection required by the Security setup policy: a *plain* xDLMS APDU
+        // is rejected when the policy requires any protection (request bits
+        // 2/3/4 or response bits 5/6/7). Protected APDUs are checked in
+        // `process_protected`.
+        //
+        // Green Book 9.2.2.5 says an APDU shall be processed only if its
+        // protection was verified and removed, and 9.2.7.2.2 requires rejecting
+        // APDUs with less protection than the policy. Table 89 has no dedicated
+        // "policy violation" row, so the nearest sanctioned one is used:
+        // "protection not verified or removed" -> `deciphering-error`. This keeps
+        // the reply indistinguishable from a real decipher failure (opaque to an
+        // attacker) and matches the protected-APDU path below.
+        #[cfg(feature = "hls-gmac")]
+        let plain_needs_protection = self.security_policy(settings.assoc_idx) & 0xFC != 0;
+        #[cfg(not(feature = "hls-gmac"))]
+        let plain_needs_protection = false;
+        // Per-object protection (encryption/signing) is an Association LN ver.3
+        // concept; ver.1 expresses only "authenticated" via the
+        // `Authenticated*` access modes (checked by `can_read`/`can_write`).
+        // Here only the global security policy applies.
+        let reject_unprotected = |tx: &mut ArrayBuffer<TX_BUF>| {
+            build_exception_response(
+                tx,
+                StateError::ServiceNotAllowed,
+                ServiceError_::DecipheringError,
+            )
+        };
+
+        let apdu_len: Option<usize> = match (
+            tag.class,
+            tag.number,
+            tag.constructed,
+            settings.state.assoc(),
+        ) {
             // ACSE: AARQ = [APPLICATION 0] IMPLICIT SEQUENCE.
             (Class::Application, 0, true, AssociationState::Idle) => self.process_aarq(
                 settings,
@@ -3892,41 +4796,35 @@ impl<const N: usize> LogicalDevice<N> {
             // (9.4.4.2 allows this optional exception-response).
             (Class::Application, 0, true, _) => build_association_not_established(tx),
             // ACSE: RLRQ = [APPLICATION 2] IMPLICIT SEQUENCE.
-            (Class::Application, 2, true, _) => handle_release(settings, apdu, tx),
-            // xDLMS: Get-Request = [192] IMPLICIT CHOICE (association established).
-            // A client-caused failure becomes an exception-response (Table 89), our
-            // own failure ends the session (see [`service_outcome`]).
-            (Class::Private, 0, false, AssociationState::Associated) => {
-                service_outcome(self.process_get(settings, apdu, tx, pools), tx)?
-            }
-            // xDLMS: Set-Request = [193] IMPLICIT CHOICE (association established).
-            (Class::Private, 1, false, AssociationState::Associated) => {
-                service_outcome(self.process_set(settings, apdu, tx, pools), tx)?
-            }
-            // xDLMS: Action-Request = [195] IMPLICIT CHOICE (association established).
-            (Class::Private, 3, false, AssociationState::Associated) => {
-                service_outcome(self.process_action(settings, apdu, tx, pools), tx)?
-            }
-            // HLS pass 3: the only service allowed while the AA is not yet
-            // authenticated. `handle_action` further restricts it to
-            // `reply_to_HLS_authentication` on the current association.
-            (Class::Private, 3, false, AssociationState::Associating) => {
-                service_outcome(self.process_action(settings, apdu, tx, pools), tx)?
+            (Class::Application, 2, true, _) => self.handle_release(settings, apdu, tx),
+            // Plain xDLMS service on a live AA. GET/SET require a fully
+            // established AA; during HLS authentication (`Associating`, after
+            // Pass 2) only ACTION (`reply_to_HLS_authentication`) is granted
+            // (Green Book 9.2.2.2.2.4). The security policy gate applies only to
+            // the *outer* APDU; the routing is shared with the decrypted inner
+            // APDU (`route_service`).
+            (Class::Private, 0 | 1 | 3, false, AssociationState::Associated)
+            | (Class::Private, 3, false, AssociationState::Associating) => {
+                if plain_needs_protection {
+                    reject_unprotected(tx)
+                } else {
+                    self.route_service(settings, tag, apdu, tx, pools)?
+                }
             }
             // Ciphered HLS pass 3 (ACTION) while the AA is still `Associating`
             // (service-specific glo-action-request, `0xCB`).
             #[cfg(feature = "hls-gmac")]
             (Class::Private, 11, false, AssociationState::Associating) => {
-                self.process_protected(settings, apdu, tx, client_address, pools)?
+                self.process_protected(settings, apdu, tx, pools)?
             }
             // Ciphered GET/SET/ACTION on an established AA: service-specific
             // glo-ciphering ([200]/[201]/[203]) / ded-ciphering ([208]/[209]/[211]),
             // general-glo-ciphering [219] / general-ded-ciphering [220]. The inner
-            // APDU is dispatched and the whole exchange is protected.
+            // APDU is routed via `route_service` and the whole exchange is protected.
             #[cfg(feature = "hls-gmac")]
             (Class::Private, 8 | 9 | 11 | 16 | 17 | 19, false, AssociationState::Associated)
             | (Class::Private, 27 | 28, false, AssociationState::Associated) => {
-                self.process_protected(settings, apdu, tx, client_address, pools)?
+                self.process_protected(settings, apdu, tx, pools)?
             }
             // GET/SET/ACTION (plain or ciphered) without an established association
             // → "Association is not established".
@@ -3944,12 +4842,82 @@ impl<const N: usize> LogicalDevice<N> {
         Ok(apdu_len)
     }
 
+    /// Route a **plain** (unprotected) xDLMS service APDU (GET/SET/ACTION) by its
+    /// tag and the association state.
+    ///
+    /// Shared by the outer plain path in [`Self::dispatch`] and by
+    /// [`Self::process_protected`] for the decrypted inner APDU: the protection
+    /// envelope is handled *around* this routing, so the inner APDU never re-enters
+    /// [`Self::dispatch`] and never re-runs the plain security-policy gate.
+    ///
+    /// A service absent from the negotiated conformance block is answered per
+    /// Table 89 ("Request not supported with negotiated conformance"); a
+    /// client-caused failure becomes an exception-response (see [`service_outcome`]).
+    #[cfg(any(feature = "tcp", feature = "ble"))]
+    fn route_service<const D: usize, const BT: usize, const H: usize>(
+        &mut self,
+        settings: &mut Settings,
+        tag: Tag,
+        apdu: &mut [u8],
+        tx: &mut ArrayBuffer<TX_BUF>,
+        pools: &mut Pools<D, BT, H>,
+    ) -> Result<Option<usize>, Error> {
+        let n = match (
+            tag.class,
+            tag.number,
+            tag.constructed,
+            settings.state.assoc(),
+        ) {
+            (Class::Private, 0, false, AssociationState::Associated) => service_outcome(
+                if settings.conformance.is_get() {
+                    self.process_get(settings, apdu, tx, pools)
+                } else {
+                    Err(RequestError::NotSupported)
+                },
+                tx,
+            )?,
+            (Class::Private, 1, false, AssociationState::Associated) => service_outcome(
+                if settings.conformance.is_set() {
+                    self.process_set(settings, apdu, tx, pools)
+                } else {
+                    Err(RequestError::NotSupported)
+                },
+                tx,
+            )?,
+            // A plain ACTION on an established AA needs `action` in the negotiated
+            // conformance; during HLS (Associating) it is HLS pass 3 — the only
+            // allowed service, restricted further by `handle_action`.
+            (Class::Private, 3, false, AssociationState::Associated) => service_outcome(
+                if settings.conformance.is_action() {
+                    self.process_action(settings, apdu, tx, pools)
+                } else {
+                    Err(RequestError::NotSupported)
+                },
+                tx,
+            )?,
+            (Class::Private, 3, false, AssociationState::Associating) => {
+                service_outcome(self.process_action(settings, apdu, tx, pools), tx)?
+            }
+            // A plain GET/SET/ACTION outside the states above is
+            // "association is not established".
+            (Class::Private, 0 | 1 | 3, false, _) => build_association_not_established(tx),
+            // Not a plain xDLMS service: a malformed/unsupported inner APDU.
+            _ => build_exception_response(
+                tx,
+                StateError::ServiceUnknown,
+                ServiceError_::OperationNotPossible,
+            ),
+        };
+        Ok(n)
+    }
+
     /// Handle a ciphered xDLMS APDU — service-specific glo/ded-ciphering
     /// (`glo-`/`ded-` `get/set/action-request`) or `general-glo-`/`general-ded-`
     /// `ciphering` APDUs (Green Book 9.2.7.2.4.6/.7):
-    /// verify/decrypt in place, dispatch the inner APDU and protect the response
-    /// with a fresh server invocation counter. Only security suite 0 (AES-128) is
-    /// supported; compression and the broadcast key-set bit are rejected.
+    /// verify/decrypt in place, route the inner APDU (`route_service`) and protect
+    /// the response with a fresh server invocation counter. Only security suite 0
+    /// (AES-128) is supported; compression and the broadcast key-set bit are
+    /// rejected.
     ///
     /// `apdu` is the received APDU; its payload is decrypted in place (RAM
     /// economy: no scratch buffer). Returns the protected response APDU length,
@@ -3965,7 +4933,7 @@ impl<const N: usize> LogicalDevice<N> {
     ///   `Settings::dedicated_key` (AES-128), AK is the global GAK. AES-256
     ///   dedicated keys are not supported.
     /// - **Invocation counters** are per encryption key (Green Book 9.2.3.3.7.3):
-    ///   [`Self::client_glo_ic`] / [`Self::server_glo_ic`] for GUEK (monotonic
+    ///   `SecuritySetupState::glo_client_ic` / `glo_server_ic` for GUEK (monotonic
     ///   across AAs), and the per-AA pair in the `Pools::dedicated` pool for the
     ///   AA's dedicated key (restart at 0 with a new key). A failed IC check or a
     ///   bad tag is answered per Table 89 with an exception-response
@@ -3978,12 +4946,12 @@ impl<const N: usize> LogicalDevice<N> {
     ///   negotiates `LN without ciphering` (`…60 85 74 05 08 01 01`), so it never
     ///   sends protected APDUs. To exercise this path, switch the client to
     ///   `LN with ciphering` (`…08 01 03`) + security policy authenticated/encrypted.
-    /// - **NVM persistence** of `server_glo_ic` / `client_glo_ic`: the pair is
-    ///   written to the `Nvm` backend attached with [`Self::set_nvm`] and restored
-    ///   by [`Self::load_invocation_counters`] (12-byte record). Without a backend
-    ///   they are RAM-only. The dedicated-key pair lives in [`Settings`] and dies
-    ///   with the AA. TODO: batch the writes for flash wear (see `server_glo_ic`).
-    /// - **One counter per key, not per client**: a single [`Self::client_glo_ic`]
+    /// - **NVM persistence** of `glo_server_ic` / `glo_client_ic`: the pair is
+    ///   written to the **hot** `Nvm` region attached with [`Self::set_nvm_ic`] and
+    ///   restored by [`Self::load_invocation_counters`] (12-byte record). Without a
+    ///   backend they are RAM-only. The dedicated-key pair lives in [`Settings`] and dies
+    ///   with the AA. TODO: batch the writes for flash wear.
+    /// - **One counter per key, not per client**: a single `glo_client_ic`
     ///   is shared by all clients using GUEK (same limitation as the single global
     ///   HLS scratch), so concurrent GUEK clients are not supported. This is now
     ///   **enforced**: at most one active AA per server may use GUEK — a second
@@ -4001,7 +4969,6 @@ impl<const N: usize> LogicalDevice<N> {
         settings: &mut Settings,
         apdu: &mut [u8],
         tx: &mut ArrayBuffer<TX_BUF>,
-        client_address: u16,
         pools: &mut Pools<D, BT, H>,
     ) -> Result<Option<usize>, Error> {
         use crate::crypto::{
@@ -4032,6 +4999,9 @@ impl<const N: usize> LogicalDevice<N> {
         const SC_A: u8 = 0x10;
 
         let req_tag = apdu[0];
+        // Security setup whose GUEK keys/counters protect this AA (primary when
+        // the AA has no `security_setup_reference`, e.g. HLS without one).
+        let guek_slot = self.security_slot(settings.assoc_idx);
         // `general` — system-title in the framing; `dedicated` — EK is the
         // dedicated key (else GUEK); `resp_tag` — the response APDU type.
         let (general, dedicated, resp_tag) = match req_tag {
@@ -4097,6 +5067,23 @@ impl<const N: usize> LogicalDevice<N> {
             return decipher_error(tx);
         }
 
+        // The AA's Security setup policy sets the minimum protection for every
+        // xDLMS APDU (Green Book 9.2.2.4, 9.2.2.5, 9.2.7.2.2): less protection
+        // than the policy is rejected. Table 89 has no dedicated "policy
+        // violation" row, so we reply `deciphering-error` ("protection not
+        // verified or removed"). Digital signing (bit 4) is not implemented yet,
+        // so a policy requiring it fails closed.
+        let policy = self.security_policy(settings.assoc_idx);
+        if policy & security_policy_bits::AUTHENTICATED_REQUEST != 0 && !a {
+            return decipher_error(tx);
+        }
+        if policy & security_policy_bits::ENCRYPTED_REQUEST != 0 && !e {
+            return decipher_error(tx);
+        }
+        if policy & security_policy_bits::DIGITALLY_SIGNED_REQUEST != 0 {
+            return decipher_error(tx);
+        }
+
         let body_start = content_start + 5;
         let tag_len = if a { GMAC_TAG_LEN } else { 0 };
         if content_len - 5 < tag_len {
@@ -4117,9 +5104,9 @@ impl<const N: usize> LogicalDevice<N> {
                 None => return decipher_error(tx),
             }
         } else {
-            Aes128::new(&self.security_keys.guek)
+            Aes128::new(&self.security.get(guek_slot).keys.guek)
         };
-        let ak = self.security_keys.gak;
+        let ak = self.security.get(guek_slot).keys.gak;
         let mut iv = [0u8; 12];
         iv[..8].copy_from_slice(&sender_title);
         iv[8..].copy_from_slice(&icv.to_be_bytes());
@@ -4137,7 +5124,7 @@ impl<const N: usize> LogicalDevice<N> {
                 None => return decipher_error(tx),
             }
         } else {
-            self.client_glo_ic
+            self.security.get(guek_slot).glo_client_ic
         };
         if icv < lowest_ic || icv == u32::MAX {
             return Ok(build_exception_response(
@@ -4178,22 +5165,43 @@ impl<const N: usize> LogicalDevice<N> {
                 None => return decipher_error(tx),
             }
         } else {
-            self.client_glo_ic = icv + 1;
-            self.save_invocation_counters();
+            self.security.get_mut(guek_slot).glo_client_ic = icv + 1;
         }
 
-        // Dispatch the (now plaintext) inner APDU; the plain response lands in
-        // tx right after the transport header.
+        // Route the (now plaintext) inner APDU through the shared service router:
+        // the protection policy was already checked above, and the inner APDU must
+        // not re-enter `dispatch` (that would re-run the plain-APDU policy gate).
         let inner = &mut apdu[body_start..body_start + body_len];
-        let n = match self.dispatch(settings, inner, tx, client_address, false, 0, pools)? {
+        let inner_tag = match Tag::get(&mut Reader::new(inner)) {
+            Ok(tag) => tag,
+            Err(_) => {
+                return Ok(build_exception_response(
+                    tx,
+                    StateError::ServiceUnknown,
+                    ServiceError_::OperationNotPossible,
+                ))
+            }
+        };
+        let n = match self.route_service(settings, inner_tag, inner, tx, pools)? {
             Some(n) => n,
             None => return Ok(None),
         };
 
-        // Protect the response: mirror A/E/suite, fresh server IC, server Sys-T.
-        let sc_resp = sc & 0x3F;
-        let a_resp = sc_resp & SC_A != 0;
-        let e_resp = sc_resp & SC_E != 0;
+        // Protect the response: mirror the request's A/E, but strengthen it to
+        // the policy minimum (bits 5/6). Response digital signing (bit 7) is not
+        // supported: fail closed if the policy requires it.
+        if policy & security_policy_bits::DIGITALLY_SIGNED_RESPONSE != 0 {
+            return decipher_error(tx);
+        }
+        let mut a_resp = sc & SC_A != 0;
+        let mut e_resp = sc & SC_E != 0;
+        if policy & security_policy_bits::AUTHENTICATED_RESPONSE != 0 {
+            a_resp = true;
+        }
+        if policy & security_policy_bits::ENCRYPTED_RESPONSE != 0 {
+            e_resp = true;
+        }
+        let sc_resp = (sc & 0x0F) | if a_resp { SC_A } else { 0 } | if e_resp { SC_E } else { 0 };
         let tag_r_len = if a_resp { GMAC_TAG_LEN } else { 0 };
         let ciph_len = 5 + n + tag_r_len;
         // Outgoing counter of the EK in use (one per key, 9.2.3.3.7.3): GUEK on
@@ -4211,7 +5219,7 @@ impl<const N: usize> LogicalDevice<N> {
             state.server_ic = next;
             next
         } else {
-            self.next_glo_ic().ok_or(Error::CounterExhausted)?
+            self.next_glo_ic(guek_slot).ok_or(Error::CounterExhausted)?
         };
         let server_title = self.server_system_title_bytes();
         let mut iv_r = [0u8; 12];
@@ -4270,1021 +5278,6 @@ impl<const N: usize> LogicalDevice<N> {
         }
         tx.set_pos(hdr + total)?;
         Ok(Some(total))
-    }
-
-    /// Decipher the AARQ `user-information` when the AA is ciphered: it carries a
-    /// `glo-initiateRequest` (`0x21`) protected with the global key (Green Book
-    /// 9.2.7.2.4.6). Writes the plaintext `InitiateRequest` APDU into `out` and
-    /// returns its length. Without the `hls-gmac` feature (no crypto) — `None`.
-    ///
-    /// EK is GUEK, so the `IC` is verified against (and advances) the GUEK
-    /// decryption counter [`Self::client_glo_ic`] (9.2.3.3.7.3): a replayed or
-    /// rolled-back counter fails the decryption and the AARQ is refused.
-    #[cfg(any(feature = "tcp", feature = "ble"))]
-    fn decipher_initiate_request(
-        &mut self,
-        ui: &[u8],
-        client_title: [u8; 8],
-        out: &mut [u8],
-    ) -> Option<usize> {
-        #[cfg(feature = "hls-gmac")]
-        {
-            use crate::crypto::{
-                gcm_ctr_in_place, gcm_decrypt_in_place, gmac_concat, Aes128, GMAC_TAG_LEN,
-            };
-            let (content_start, content_len, _) = parse_protected_framing(ui, false)?;
-            if content_len < 5 {
-                return None;
-            }
-            let content = &ui[content_start..content_start + content_len];
-            let sc = content[0];
-            if sc & 0xC0 != 0 || sc & 0x0F != 0 {
-                return None; // compression / key-set / suite != 0
-            }
-            let icv = u32::from_be_bytes([content[1], content[2], content[3], content[4]]);
-            // IC verification of the GUEK decryption function (9.2.3.3.7.3).
-            // An IC equal to the maximum is rejected: the counter cannot advance
-            // past it (accepting it would wrap the lowest-acceptable value to 0).
-            if icv < self.client_glo_ic || icv == u32::MAX {
-                return None;
-            }
-            let a = sc & 0x10 != 0;
-            let e = sc & 0x20 != 0;
-            let tag_len = if a { GMAC_TAG_LEN } else { 0 };
-            if content_len - 5 < tag_len {
-                return None;
-            }
-            let body_len = content_len - 5 - tag_len;
-            if out.len() < body_len {
-                return None;
-            }
-            out[..body_len].copy_from_slice(&content[5..5 + body_len]);
-            let tag = &content[5 + body_len..5 + body_len + tag_len];
-
-            let mut iv = [0u8; 12];
-            iv[..8].copy_from_slice(&client_title);
-            iv[8..].copy_from_slice(&icv.to_be_bytes());
-            let ek = Aes128::new(&self.security_keys.guek);
-            let ak = self.security_keys.gak;
-            let mut aad = [0u8; 17];
-            aad[0] = sc;
-            aad[1..].copy_from_slice(&ak);
-
-            let ok = if e && a {
-                gcm_decrypt_in_place(&ek, &iv, &aad, &mut out[..body_len], tag)
-            } else if e {
-                gcm_ctr_in_place(&ek, &iv, &mut out[..body_len]);
-                true
-            } else if a {
-                let t = gmac_concat(&ek, &iv, &aad, &out[..body_len]);
-                let mut diff = 0u8;
-                for i in 0..GMAC_TAG_LEN {
-                    diff |= t[i] ^ tag[i];
-                }
-                diff == 0
-            } else {
-                true
-            };
-            if !ok {
-                return None;
-            }
-            // Successful verification lifts the lowest acceptable value (9.2.3.3.7.3).
-            // `icv != u32::MAX` is guaranteed above, so this cannot overflow.
-            self.client_glo_ic = icv + 1;
-            self.save_invocation_counters();
-            Some(body_len)
-        }
-        #[cfg(not(feature = "hls-gmac"))]
-        {
-            let _ = (ui, client_title, out);
-            None
-        }
-    }
-
-    /// Encode the AARE `user-information` into `out` and return its length.
-    ///
-    /// Plain AA — the `InitiateResponse` APDU (`0x08`). Ciphered AA — a
-    /// `glo-initiateResponse` (`0x28`) protected with the global key, mirroring the
-    /// request's A/E/suite (`request_sc`), with a fresh server IC and the server
-    /// system title (Green Book 9.2.7.2.4.6). `None` if it does not fit / no crypto.
-    #[cfg(any(feature = "tcp", feature = "ble"))]
-    fn build_aare_user_information(
-        &mut self,
-        settings: &Settings,
-        request_sc: Option<u8>,
-        out: &mut [u8],
-    ) -> Option<usize> {
-        let resp = InitiateResponse::new(settings.conformance, settings.max_receive_pdu());
-        let mut plain = [0u8; 40];
-        let plen = {
-            let mut b = ByteBuffer::new(&mut plain);
-            resp.put(&mut b).ok()?
-        };
-        if !settings.is_ciphered() {
-            if out.len() < plen {
-                return None;
-            }
-            out[..plen].copy_from_slice(&plain[..plen]);
-            return Some(plen);
-        }
-        #[cfg(feature = "hls-gmac")]
-        {
-            use crate::crypto::{
-                gcm_ctr_in_place, gcm_encrypt_in_place, gmac_concat, Aes128, GMAC_TAG_LEN,
-            };
-            let sc = request_sc.unwrap_or(0x30);
-            let a = sc & 0x10 != 0;
-            let e = sc & 0x20 != 0;
-            let tag_len = if a { GMAC_TAG_LEN } else { 0 };
-            let ciph_len = 5 + plen + tag_len;
-            let lc = axdr_len_size(ciph_len);
-            let total = 1 + lc + ciph_len;
-            if out.len() < total {
-                return None;
-            }
-
-            // `None` if the counter is exhausted: an accept-AARE cannot be
-            // encrypted, so the AA is not established.
-            let ic_resp = self.next_glo_ic()?;
-            let server_title = self.server_system_title_bytes();
-            let mut iv = [0u8; 12];
-            iv[..8].copy_from_slice(&server_title);
-            iv[8..].copy_from_slice(&ic_resp.to_be_bytes());
-            let ak = self.security_keys.gak;
-            let ek = Aes128::new(&self.security_keys.guek);
-            let mut aad = [0u8; 17];
-            aad[0] = sc;
-            aad[1..].copy_from_slice(&ak);
-
-            out[0] = 0x28; // glo-initiateResponse
-            let mut p = 1;
-            p += write_axdr_len(&mut out[p..], ciph_len);
-            out[p] = sc;
-            out[p + 1..p + 5].copy_from_slice(&ic_resp.to_be_bytes());
-            let payload = p + 5;
-            out[payload..payload + plen].copy_from_slice(&plain[..plen]);
-
-            let auth: Option<[u8; GMAC_TAG_LEN]> = if e && a {
-                let mut t = [0u8; GMAC_TAG_LEN];
-                gcm_encrypt_in_place(&ek, &iv, &aad, &mut out[payload..payload + plen], &mut t);
-                Some(t)
-            } else if e {
-                gcm_ctr_in_place(&ek, &iv, &mut out[payload..payload + plen]);
-                None
-            } else if a {
-                Some(gmac_concat(&ek, &iv, &aad, &out[payload..payload + plen]))
-            } else {
-                None
-            };
-            if let Some(t) = auth {
-                out[payload + plen..payload + plen + GMAC_TAG_LEN].copy_from_slice(&t);
-            }
-            Some(total)
-        }
-        #[cfg(not(feature = "hls-gmac"))]
-        {
-            let _ = request_sc;
-            None
-        }
-    }
-
-    /// AARQ → AARE: parse the association request, check client_SAP,
-    /// application-context and DLMS version; write the AARE (APDU) into tx.
-    ///
-    /// `Some(n)` — an `n`-byte AARE is in `tx` and is to be sent; `None` — no reply:
-    /// the APDU is dropped (encoding failure — unreachable in practice: the AARE is a
-    /// few dozen bytes in a `TX_BUF`-sized buffer) or the AA is unconfirmed
-    /// (`response_allowed == false`: the AARE is encoded but must not be sent).
-    ///
-    /// Only an *accepted* AARQ leaves negotiated state in `settings`; a rejection
-    /// or a drop resets them to [`Settings::new`] so that the session stays clean
-    /// (an undecodable AARQ is dropped, an AARQ with unacceptable syntax is
-    /// rejected with an `acse-service-provider` diagnostic — Green Book 9.3.2,
-    /// 9.4.4.1).
-    #[cfg(any(feature = "tcp", feature = "ble"))]
-    fn process_aarq<const D: usize, const BT: usize, const H: usize>(
-        &mut self,
-        settings: &mut Settings,
-        apdu: &[u8],
-        tx: &mut ArrayBuffer<TX_BUF>,
-        client_address: u16,
-        can_associate: bool,
-        conn_id: usize,
-        pools: &mut Pools<D, BT, H>,
-    ) -> Option<usize> {
-        // Green Book 9.3.2: the `.indication` primitive is generated only for a
-        // correctly formatted AARQ. An undecodable one is discarded (the AARE
-        // would have to echo `application-context-name`, which is unknown here):
-        // the AA is not established and the session stays `Idle`.
-        let aarq = {
-            let mut r = Reader::new(apdu);
-            // TODO: the whole AARQapdu is decoded here, but only
-            // application_context_name, user_information and calling_ap_title are used.
-            // The remaining fields (called-AP-title, invocation-id, authentication-value
-            // etc.) are not needed yet. When they are — decide whether to store
-            // them owned in Settings (grows the persistent Session RAM) or introduce
-            // a partial decoder (saves ~120 B of transient stack).
-            match AARQapdu::get(&mut r) {
-                Ok(aarq) => aarq,
-                Err(_) => return None,
-            }
-        };
-
-        // The AARE echoes the proposed application-context-name, so it is needed
-        // for the rejections below too (short names are rejected there).
-        settings.app_context = aarq.application_context_name;
-
-        // `user-information` carries the xDLMS InitiateRequest: plain (`0x01`) or,
-        // for a ciphered AA, a ciphered `glo-initiateRequest` (`0x21`). Missing or
-        // malformed → "the AARQ syntax is not acceptable" (9.4.4.1): an AARE with
-        // an `acse-service-provider` diagnostic; no `.indication` is issued and
-        // the AA is not established.
-        let mut initiate_plain = [0u8; 64];
-        let req = match aarq.user_information {
-            Some(ui) if settings.is_ciphered() => aarq
-                .calling_ap_title
-                .and_then(|c| SystemTitle::from_slice(c).ok())
-                .map(|t| *t.as_bytes())
-                .and_then(|title| self.decipher_initiate_request(ui, title, &mut initiate_plain))
-                .and_then(|plen| {
-                    InitiateRequest::get(&mut Reader::new(&initiate_plain[..plen])).ok()
-                }),
-            Some(ui) => InitiateRequest::get(&mut Reader::new(ui)).ok(),
-            None => None,
-        };
-        // Protection of the incoming InitiateRequest (plain → `None`), used for the
-        // policy / dedicated-key checks and for mirroring in the AARE.
-        #[cfg(feature = "hls-gmac")]
-        let initiate_header = aarq.user_information.and_then(ciphered_initiate_header);
-        let Some(req) = req else {
-            // Whether the client waits for an AARE is flagged inside the
-            // (unreadable) InitiateRequest; only unconfirmed AAs mark it
-            // explicitly, so the reply is sent.
-            return reject_aarq(
-                settings,
-                tx,
-                AssociationResult::RejectedPermanent,
-                AssociateSourceDiagnostic::ServiceProvider(AcseServiceProvider::NoReasonGiven),
-                UserInformation::None,
-                true,
-            );
-        };
-
-        // No free association slot: reject as transient instead of accepting an AA
-        // that cannot be stored — a successful AARE followed by a forgotten context
-        // would desynchronise the client. Precedent: the HLS "scratch busy" reject.
-        if !can_associate {
-            return reject_aarq(
-                settings,
-                tx,
-                AssociationResult::RejectedTransient,
-                AssociateSourceDiagnostic::ServiceProvider(AcseServiceProvider::NoReasonGiven),
-                UserInformation::None,
-                req.response_allowed,
-            );
-        }
-
-        let proposed_dlms_version = req.proposed_dlms_version_number;
-
-        settings.conformance = req
-            .proposed_conformance
-            .intersection(self.supported_conformance());
-        // Negotiated send size: the client's max receive PDU, capped by the server's
-        // own send capability on this medium.
-        settings.tx_max = core::cmp::min(settings.max_send_pdu(), req.client_max_receive_pdu_size);
-        // Authentication chosen by the client (sender-acse-requirements, bit 0).
-        settings.authenticated = aarq.sender_acse_requirements;
-
-        // Client system-title (calling-AP-title). Invalid length → reject.
-        match aarq.calling_ap_title {
-            Some(calling) => match SystemTitle::from_slice(calling) {
-                Ok(title) => settings.system_title_c = Some(title),
-                Err(_) => {
-                    return reject_aarq(
-                        settings,
-                        tx,
-                        AssociationResult::RejectedPermanent,
-                        AssociateSourceDiagnostic::ServiceUser(
-                            AcseServiceUser::CallingApTitleNotRecognized,
-                        ),
-                        UserInformation::None,
-                        req.response_allowed,
-                    );
-                }
-            },
-            None => {
-                // With ciphering the calling-AP-title is required (client
-                // identifier for key agreement); missing → no-reason-given.
-                if settings.is_ciphered() {
-                    return reject_aarq(
-                        settings,
-                        tx,
-                        AssociationResult::RejectedPermanent,
-                        AssociateSourceDiagnostic::ServiceProvider(
-                            AcseServiceProvider::NoReasonGiven,
-                        ),
-                        UserInformation::None,
-                        req.response_allowed,
-                    );
-                }
-                settings.system_title_c = None;
-            }
-        }
-
-        // called-AP-title check: if the client explicitly names a title,
-        // it must match the server-system-title (otherwise called-AP-title-not-recognized).
-        if let Some(called) = aarq.called_ap_title {
-            if &self.server_system_title_bytes()[..] != called {
-                return reject_aarq(
-                    settings,
-                    tx,
-                    AssociationResult::RejectedPermanent,
-                    AssociateSourceDiagnostic::ServiceUser(
-                        AcseServiceUser::CalledApTitleNotRecognized,
-                    ),
-                    UserInformation::None,
-                    req.response_allowed,
-                );
-            }
-        }
-
-        // client_SAP = client address (WPDU `source wPort`, HDLC source address);
-        // find the Association LN instance whose `client_SAP` matches it
-        // (`associated_partners_id`, attr 3, is computed from that field).
-        let (assoc_idx, client_sap) =
-            match self.objects.iter().enumerate().find_map(|(idx, obj)| {
-                let assoc = obj.as_any().downcast_ref::<AssociationLn>()?;
-                let sap = assoc.client_sap()?;
-                (u16::from(sap) == client_address).then_some((idx as u8, sap))
-            }) {
-                Some(v) => v,
-                None => {
-                    return reject_aarq(
-                        settings,
-                        tx,
-                        AssociationResult::RejectedPermanent,
-                        AssociateSourceDiagnostic::ServiceUser(
-                            AcseServiceUser::AuthenticationFailure,
-                        ),
-                        UserInformation::None,
-                        req.response_allowed,
-                    );
-                }
-            };
-        settings.assoc_idx = assoc_idx;
-        settings.client_sap = client_sap;
-
-        // security_suite comes from the Security setup (attr 3) referenced by
-        // the association via security_setup_reference (attr 9). Without a
-        // reference (e.g. LLS) the default AesGcm128 remains — unused.
-        let security_suite = self
-            .security_suite(assoc_idx)
-            .unwrap_or(SecuritySuite::AesGcm128);
-
-        // Client dedicated key (only when ciphering; length checked against the suite).
-        let dedicated_key = if settings.is_ciphered() {
-            req.dedicated_key
-                .filter(|k| k.len() == security_suite.key_len())
-                .and_then(DedicatedKey::from_slice)
-        } else {
-            None
-        };
-
-        // GUEK exclusivity: this AA protects data with the global GUEK if it uses
-        // HLS, or ciphering without a dedicated key. The GUEK invocation counters
-        // (`LogicalDevice::server_glo_ic` / `client_glo_ic`) are global, so a second
-        // active GUEK AA would make them unresolvable. Reject it as transient —
-        // Green Book 9.4.4.1: acse-service-provider, no-reason-given (the same
-        // choice as the "HLS scratch busy" and "no free slot" rejects).
-        let this_uses_guek = dedicated_key.is_none()
-            && (settings.is_ciphered()
-                || matches!(
-                    aarq.mechanism_name,
-                    Some(MechanismName::HighLevelSecurityGmac)
-                        | Some(MechanismName::HighLevelSecurityEcdsa)
-                ));
-        if this_uses_guek {
-            // One GUEK AA per server (global IC pair). Any existing owner is a
-            // conflict; a normal reconnect after disconnect finds `None`.
-            let conflict = self.guek_owner.is_some();
-            if conflict {
-                return reject_aarq(
-                    settings,
-                    tx,
-                    AssociationResult::RejectedTransient,
-                    AssociateSourceDiagnostic::ServiceProvider(AcseServiceProvider::NoReasonGiven),
-                    UserInformation::None,
-                    req.response_allowed,
-                );
-            }
-        }
-
-        // Enforce the InitiateRequest protection rules (Green Book 9.1.4.4):
-        // dedicated key ⇒ authenticated+encrypted; security policy minimum.
-        #[cfg(feature = "hls-gmac")]
-        if let Some(diagnostic) = self.check_initiate_protection(
-            settings,
-            initiate_header.map(|(sc, _)| sc),
-            req.dedicated_key.is_some(),
-        ) {
-            let ui = UserInformation::Response(InitiateResponse::new(
-                settings.conformance,
-                settings.max_receive_pdu(),
-            ));
-            return reject_aarq(
-                settings,
-                tx,
-                AssociationResult::RejectedPermanent,
-                AssociateSourceDiagnostic::ServiceUser(diagnostic),
-                ui,
-                req.response_allowed,
-            );
-        }
-
-        // The dedicated key is a session key for this AA (Green Book 3.2.62): its
-        // state (key + IC pair) is allocated lazily in the `Pools::dedicated`
-        // pool when the AA is accepted, so AAs without one pay nothing inline.
-
-        if matches!(
-            settings.app_context,
-            ApplicationContextName::ShortNameCiphering
-                | ApplicationContextName::ShortNameNoCiphering
-        ) {
-            // Short names are not supported: the AARE echoes LN without ciphering.
-            settings.app_context = ApplicationContextName::LogicalNameNoCiphering;
-            return reject_aarq(
-                settings,
-                tx,
-                AssociationResult::RejectedPermanent,
-                AssociateSourceDiagnostic::ServiceUser(
-                    AcseServiceUser::ApplicationContextNameNotSupported,
-                ),
-                UserInformation::None,
-                req.response_allowed,
-            );
-        }
-
-        if proposed_dlms_version < DLMS_VERSION_NUMBER {
-            // Reject: dlms-version-too-low → AARE(RejectedPermanent) +
-            // ConfirmedServiceError(initiate-error: dlms-version-too-low).
-            return reject_aarq(
-                settings,
-                tx,
-                AssociationResult::RejectedPermanent,
-                AssociateSourceDiagnostic::ServiceUser(AcseServiceUser::NoReasonGiven),
-                UserInformation::Error(ConfirmedServiceError {
-                    tag: confirmed_service_error_tag::INITIATE_ERROR,
-                    service_error: SnServiceError::Initiate(Initiate::DlmsVersionTooLow),
-                }),
-                req.response_allowed,
-            );
-        }
-
-        // `authentication_mechanism_name` (attr 6) of the selected association:
-        // the requested mechanism must match the configured `mechanism_id`
-        // **exactly** (Green Book 9.4.4.1: an unacceptable mechanism-name shall
-        // refuse the AA). A missing mechanism is accepted only for an anonymous
-        // association; an authenticating association additionally requires the
-        // authentication functional unit (sender-acse-requirements, bit 0).
-        if let Some(expected) = self
-            .attr_codec(assoc_idx, ATTR_AUTHENTICATION_MECHANISM_NAME)
-            .and_then(|codec| codec.authentication_mechanism())
-        {
-            let diagnostic = if expected == MechanismName::LowestLevelSecurity as u8 {
-                // Anonymous association: the mechanism may be absent, but if the
-                // client names one it must be the lowest-level mechanism.
-                match aarq.mechanism_name {
-                    None => None,
-                    Some(m) if m as u8 == expected => None,
-                    Some(_) => Some(AcseServiceUser::AuthenticationMechanismNameNotRecognised),
-                }
-            } else if !settings.authenticated {
-                // The association requires authentication, but the functional unit
-                // is not selected → the mechanism name is required (12).
-                Some(AcseServiceUser::AuthenticationMechanismNameRequired)
-            } else {
-                match aarq.mechanism_name {
-                    None => Some(AcseServiceUser::AuthenticationMechanismNameRequired),
-                    Some(m) if m as u8 != expected => {
-                        Some(AcseServiceUser::AuthenticationMechanismNameNotRecognised)
-                    }
-                    Some(_) => None,
-                }
-            };
-            if let Some(diagnostic) = diagnostic {
-                // Green Book 9.4.4.1: a rejected AA carries the server's
-                // xDLMS context (InitiateResponse) in user-information.
-                let ui = UserInformation::Response(InitiateResponse::new(
-                    settings.conformance,
-                    settings.max_receive_pdu(),
-                ));
-                return reject_aarq(
-                    settings,
-                    tx,
-                    AssociationResult::RejectedPermanent,
-                    AssociateSourceDiagnostic::ServiceUser(diagnostic),
-                    ui,
-                    req.response_allowed,
-                );
-            }
-        }
-
-        // Authentication: dispatch by mechanism-name (checked only when
-        // authentication is chosen — sender-acse-requirements, bit 0).
-        match (settings.authenticated, aarq.mechanism_name) {
-            // LLS (LowLevelSecurity = 1): the password from calling-authentication-value
-            // is compared against the `secret` attribute (attr 7) of the chosen association.
-            (true, Some(MechanismName::LowLevelSecurity)) => {
-                if !self.verify_lls_secret(settings, &aarq) {
-                    let ui = UserInformation::Response(InitiateResponse::new(
-                        settings.conformance,
-                        settings.max_receive_pdu(),
-                    ));
-                    return reject_aarq(
-                        settings,
-                        tx,
-                        AssociationResult::RejectedPermanent,
-                        AssociateSourceDiagnostic::ServiceUser(
-                            AcseServiceUser::AuthenticationFailure,
-                        ),
-                        ui,
-                        req.response_allowed,
-                    );
-                }
-            }
-            // HLS/ECDSA (7) → 4-pass handshake (implemented below).
-            #[cfg(any(feature = "ecdsa_p256", feature = "ecdsa_p384"))]
-            (true, Some(MechanismName::HighLevelSecurityEcdsa)) => {
-                // Allocate the dedicated-key state up front; freed below if the
-                // handshake is rejected.
-                let mut ded_slot = NO_SLOT;
-                if let Some(k) = dedicated_key {
-                    match pools.dedicated.alloc(k) {
-                        Some(i) => ded_slot = i,
-                        None => {
-                            return reject_aarq(
-                                settings,
-                                tx,
-                                AssociationResult::RejectedTransient,
-                                AssociateSourceDiagnostic::ServiceProvider(
-                                    AcseServiceProvider::NoReasonGiven,
-                                ),
-                                UserInformation::None,
-                                req.response_allowed,
-                            )
-                        }
-                    }
-                }
-                let started = self.start_hls_handshake(
-                    settings,
-                    &aarq,
-                    tx,
-                    req.response_allowed,
-                    &mut pools.hls,
-                );
-                if settings.state == AssociationState::Associating {
-                    settings.dedicated_slot = ded_slot;
-                    // Reserve GUEK while the handshake is in progress.
-                    if this_uses_guek {
-                        self.guek_owner = Some(GuekOwner {
-                            addr: client_address,
-                            conn: conn_id,
-                        });
-                    }
-                } else {
-                    pools.dedicated.free(ded_slot);
-                }
-                return started;
-            }
-            // HLS/GMAC (5) → 4-pass handshake with our own AES-128/GMAC.
-            #[cfg(feature = "hls-gmac")]
-            (true, Some(MechanismName::HighLevelSecurityGmac)) => {
-                let mut ded_slot = NO_SLOT;
-                if let Some(k) = dedicated_key {
-                    match pools.dedicated.alloc(k) {
-                        Some(i) => ded_slot = i,
-                        None => {
-                            return reject_aarq(
-                                settings,
-                                tx,
-                                AssociationResult::RejectedTransient,
-                                AssociateSourceDiagnostic::ServiceProvider(
-                                    AcseServiceProvider::NoReasonGiven,
-                                ),
-                                UserInformation::None,
-                                req.response_allowed,
-                            )
-                        }
-                    }
-                }
-                let started =
-                    self.start_hls_gmac(settings, &aarq, tx, req.response_allowed, &mut pools.hls);
-                if settings.state == AssociationState::Associating {
-                    settings.dedicated_slot = ded_slot;
-                    if this_uses_guek {
-                        self.guek_owner = Some(GuekOwner {
-                            addr: client_address,
-                            conn: conn_id,
-                        });
-                    }
-                } else {
-                    pools.dedicated.free(ded_slot);
-                }
-                return started;
-            }
-            // Anonymous association with the authentication functional unit
-            // selected explicitly: nothing to verify at this layer.
-            (true, Some(MechanismName::LowestLevelSecurity)) => {}
-            // Any other selected HLS mechanism (GMAC = 5, MD5/SHA-1/SHA-256, or
-            // ECDSA without the crypto feature) is not implemented yet. Fail
-            // closed instead of silently accepting an unauthenticated AA.
-            // TODO: start the GMAC 4-pass handshake here (AES-GCM backend is
-            // ready in `crypto.rs`; wiring is the next step).
-            (true, Some(_)) => {
-                let ui = UserInformation::Response(InitiateResponse::new(
-                    settings.conformance,
-                    settings.max_receive_pdu(),
-                ));
-                return reject_aarq(
-                    settings,
-                    tx,
-                    AssociationResult::RejectedPermanent,
-                    AssociateSourceDiagnostic::ServiceUser(AcseServiceUser::AuthenticationFailure),
-                    ui,
-                    req.response_allowed,
-                );
-            }
-            // No authentication functional unit (or its bit is clear, which for
-            // an authenticating association was rejected above).
-            _ => {}
-        }
-
-        // Non-HLS accept: all checks passed — allocate the dedicated-key state now.
-        let mut ded_slot = NO_SLOT;
-        if let Some(k) = dedicated_key {
-            match pools.dedicated.alloc(k) {
-                Some(i) => ded_slot = i,
-                None => {
-                    return reject_aarq(
-                        settings,
-                        tx,
-                        AssociationResult::RejectedTransient,
-                        AssociateSourceDiagnostic::ServiceProvider(
-                            AcseServiceProvider::NoReasonGiven,
-                        ),
-                        UserInformation::None,
-                        req.response_allowed,
-                    )
-                }
-            }
-        }
-        settings.dedicated_slot = ded_slot;
-
-        // Association established (the AARE is written to tx; an unconfirmed AA turns
-        // it into `None` below). For a ciphered AA the user-information is a
-        // Ciphered AA: the AARE user-information is a protected
-        // `glo-initiateResponse` mirroring the request; plain otherwise.
-        #[cfg(feature = "hls-gmac")]
-        let request_sc = initiate_header.map(|(sc, _)| sc);
-        #[cfg(not(feature = "hls-gmac"))]
-        let request_sc: Option<u8> = None;
-
-        let mut ui_buf = [0u8; 64];
-        let ui_len = match self.build_aare_user_information(settings, request_sc, &mut ui_buf) {
-            Some(n) => n,
-            None => {
-                // Does not fit (should be unreachable) or the GUEK counter is
-                // exhausted: no accept-AARE can be produced, so the AA is not
-                // established (the client retries; the operator re-establishes keys).
-                pools.dedicated.free(ded_slot);
-                *settings = Settings::new();
-                return None;
-            }
-        };
-        let n = match put_aare(
-            tx,
-            settings.app_context,
-            AssociationResult::Accepted,
-            AssociateSourceDiagnostic::ServiceUser(AcseServiceUser::Null),
-            UserInformation::Raw(&ui_buf[..ui_len]),
-        ) {
-            Ok(n) => n,
-            // Cannot answer at all: drop the APDU and leave the session clean.
-            Err(_) => {
-                debug_assert!(false, "AARE does not fit into tx");
-                pools.dedicated.free(ded_slot);
-                *settings = Settings::new();
-                return None;
-            }
-        };
-        settings.state = AssociationState::Associated;
-        // Non-HLS GUEK AA is established right away: take the global GUEK.
-        if this_uses_guek {
-            self.guek_owner = Some(GuekOwner {
-                addr: client_address,
-                conn: conn_id,
-            });
-        }
-        // An unconfirmed AA (`response_allowed == false`) gets the AARE encoded but not
-        // sent: `None` — nothing to send.
-        if req.response_allowed {
-            Some(n)
-        } else {
-            None
-        }
-    }
-
-    /// LLS: compare the password from `calling-authentication-value` with `secret` (attr 7)
-    /// of the chosen association. On a missing secret — fail-closed (`false`).
-    #[cfg(any(feature = "tcp", feature = "ble"))]
-    fn verify_lls_secret(&self, settings: &Settings, aarq: &AARQapdu<'_>) -> bool {
-        let expected = self
-            .attr_codec(settings.assoc_idx, ATTR_SECRET)
-            .and_then(|codec| codec.octet_string());
-        let provided = match aarq.calling_authentication_value {
-            Some(AuthenticationValue::CharString(v)) => v,
-            Some(AuthenticationValue::BitString(v)) => v,
-            None => &[],
-        };
-        match expected {
-            Some(secret) => provided == secret,
-            None => false,
-        }
-    }
-
-    /// Pass 1/2 HLS-handshake (ECDSA, 4-pass): accept CtoS (calling-authentication-value)
-    /// and the client certificate (calling-AE-qualifier), generate StoC and reply AARE
-    /// (accepted + HLS 0x0E + responding-authentication-value = StoC). Passes 3/4 go through
-    /// the ACTION method `reply_to_HLS_authentication` (follow-up: ActionRequest/ActionResponse).
-    #[cfg(all(
-        any(feature = "tcp", feature = "ble"),
-        any(feature = "ecdsa_p256", feature = "ecdsa_p384")
-    ))]
-    fn start_hls_handshake<const H: usize>(
-        &mut self,
-        settings: &mut Settings,
-        aarq: &AARQapdu<'_>,
-        tx: &mut ArrayBuffer<TX_BUF>,
-        response_allowed: bool,
-        hls: &mut HlsPool<H>,
-    ) -> Option<usize> {
-        // One handshake per connection: the device-wide pool has its own depth.
-        if settings.hls_slot == NO_SLOT && !hls.has_free() {
-            return reject_aarq(
-                settings,
-                tx,
-                AssociationResult::RejectedTransient,
-                AssociateSourceDiagnostic::ServiceProvider(AcseServiceProvider::NoReasonGiven),
-                UserInformation::None,
-                response_allowed,
-            );
-        }
-
-        // The client certificate is required for HLS (length 64/96 → P256/P384).
-        // TODO: confirm that qualifier = only the public key (not system-title || key).
-        let qualifier = match aarq.calling_ae_qualifier {
-            Some(cert) => CallingAeQualifier::from_slice(cert),
-            None => {
-                return reject_aarq(
-                    settings,
-                    tx,
-                    AssociationResult::RejectedPermanent,
-                    AssociateSourceDiagnostic::ServiceUser(
-                        AcseServiceUser::CallingAeQualifierNotRecognized,
-                    ),
-                    UserInformation::None,
-                    response_allowed,
-                );
-            }
-        };
-        if matches!(qualifier, CallingAeQualifier::None) {
-            return reject_aarq(
-                settings,
-                tx,
-                AssociationResult::RejectedPermanent,
-                AssociateSourceDiagnostic::ServiceUser(
-                    AcseServiceUser::CallingAeQualifierNotRecognized,
-                ),
-                UserInformation::None,
-                response_allowed,
-            );
-        }
-
-        // CtoS — client challenge from calling-authentication-value (optional;
-        // the server needs it for pass 4, where it returns f(CtoS)).
-        let ctos = match aarq.calling_authentication_value {
-            Some(AuthenticationValue::CharString(v)) => v,
-            Some(AuthenticationValue::BitString(v)) => v,
-            None => &[],
-        };
-        // TODO: server-to-client challenge (StoC) — random value (RNG); constant stub.
-        let stoc = [0x43u8; 16];
-
-        // AARE (pass 2): accepted + HLS success + StoC in responding-authentication-value.
-        let server_title = self.server_system_title_bytes();
-        let aare = AAREapdu {
-            application_context_name: settings.app_context,
-            result: AssociationResult::Accepted,
-            // TODO: confirm the "HLS success (0x0E)" encoding — probably
-            // acse-service-user: authentication-required (14 = 0x0E).
-            result_source_diagnostic: AssociateSourceDiagnostic::ServiceUser(
-                AcseServiceUser::AuthenticationRequired,
-            ),
-            responding_ap_title: Some(&server_title),
-            responding_ae_qualifier: None,
-            responding_ap_invocation_id: None,
-            responding_ae_invocation_id: None,
-            responder_acse_requirements: Some(&[0x07, 0x80]),
-            mechanism_name: None,
-            responding_authentication_value: Some(AuthenticationValue::CharString(&stoc)),
-            // TODO: a ciphered AA (`LN_WITH_CIPHERING`) should carry a ciphered
-            // `glo-initiateResponse` here (see `build_aare_user_information`); the
-            // ECDSA + ciphering path is not wired yet (GMAC path is).
-            user_information: None,
-        };
-        // Encode first, commit afterwards: a failed encoding must not leave the
-        // handshake scratch claimed (it would reject all later HLS associations).
-        let encoded = {
-            let n = {
-                let mut buf = ByteBuffer::new(tx.as_bytes_mut());
-                if buf.set_pos(WPDU_HEADER_LEN).is_ok() {
-                    aare.put(&mut buf).ok()
-                } else {
-                    None
-                }
-            };
-            n.filter(|&n| tx.set_pos(WPDU_HEADER_LEN + n).is_ok())
-        };
-        let Some(n) = encoded else {
-            // Cannot answer: drop the APDU and leave the session clean.
-            debug_assert!(false, "AARE does not fit into tx");
-            hls.clear(settings);
-            *settings = Settings::new();
-            return None;
-        };
-
-        // Claim a pool slot for the handshake (released after pass 3/4, on RLRQ
-        // or on disconnect).
-        if !hls.start(settings, MechanismName::HighLevelSecurityEcdsa as u8) {
-            return reject_aarq(
-                settings,
-                tx,
-                AssociationResult::RejectedTransient,
-                AssociateSourceDiagnostic::ServiceProvider(AcseServiceProvider::NoReasonGiven),
-                UserInformation::None,
-                response_allowed,
-            );
-        }
-        let handshake = hls.state_mut(settings).expect("HLS slot allocated above");
-        handshake.qualifier = qualifier;
-        let len = ctos.len().min(16);
-        handshake.ctos.set(&ctos[..len]);
-        handshake.stoc.set(&stoc[..16]);
-        settings.state = AssociationState::Associating;
-        // An unconfirmed AA gets the AARE encoded but not sent.
-        if response_allowed {
-            Some(n)
-        } else {
-            None
-        }
-    }
-
-    /// Pass 1/2 HLS handshake for mechanism 5 (GMAC): validate CtoS and the
-    /// client system title (IV), generate a random StoC and reply with an AARE
-    /// (accepted + `authentication-required` + mechanism 5 + ACSE bit 0 + StoC).
-    /// Passes 3/4 go through the ACTION method `reply_to_HLS_authentication`.
-    #[cfg(all(any(feature = "tcp", feature = "ble"), feature = "hls-gmac"))]
-    fn start_hls_gmac<const H: usize>(
-        &mut self,
-        settings: &mut Settings,
-        aarq: &AARQapdu<'_>,
-        tx: &mut ArrayBuffer<TX_BUF>,
-        response_allowed: bool,
-        hls: &mut HlsPool<H>,
-    ) -> Option<usize> {
-        use crate::crypto::HLS_CHALLENGE_MAX;
-
-        // One handshake per connection: the device-wide pool has its own depth.
-        if settings.hls_slot == NO_SLOT && !hls.has_free() {
-            return reject_aarq(
-                settings,
-                tx,
-                AssociationResult::RejectedTransient,
-                AssociateSourceDiagnostic::ServiceProvider(AcseServiceProvider::NoReasonGiven),
-                UserInformation::None,
-                response_allowed,
-            );
-        }
-
-        // The client system title is the fixed IV field for pass 3.
-        if settings.system_title_c.is_none() {
-            return reject_aarq(
-                settings,
-                tx,
-                AssociationResult::RejectedPermanent,
-                AssociateSourceDiagnostic::ServiceUser(AcseServiceUser::NoReasonGiven),
-                UserInformation::None,
-                response_allowed,
-            );
-        }
-
-        // The server system title is the fixed IV field for pass 4.
-        let server_title = self.server_system_title_bytes();
-
-        // CtoS: a random string of 8..64 octets (Green Book Table 42).
-        let ctos = match aarq.calling_authentication_value {
-            Some(AuthenticationValue::CharString(v)) => v,
-            Some(AuthenticationValue::BitString(v)) => v,
-            None => &[],
-        };
-        if ctos.len() < 8 || ctos.len() > HLS_CHALLENGE_MAX {
-            return reject_aarq(
-                settings,
-                tx,
-                AssociationResult::RejectedPermanent,
-                AssociateSourceDiagnostic::ServiceUser(AcseServiceUser::AuthenticationFailure),
-                UserInformation::None,
-                response_allowed,
-            );
-        }
-
-        // StoC: random and different from CtoS (the client must reject equality).
-        let stoc_len = 16;
-        let mut stoc = [0u8; HLS_CHALLENGE_MAX];
-        self.fill_random(&mut stoc[..stoc_len]);
-        if ctos.len() == stoc_len && ctos == &stoc[..stoc_len] {
-            stoc[0] ^= 1;
-        }
-
-        // AARE must carry the negotiated xDLMS context: a plain InitiateResponse, or
-        // a ciphered `glo-initiateResponse` for a ciphered AA.
-        let request_sc = if settings.is_ciphered() {
-            aarq.user_information
-                .and_then(ciphered_initiate_header)
-                .map(|(sc, _)| sc)
-        } else {
-            None
-        };
-        let mut ui = [0u8; 64];
-        let ui_len = self.build_aare_user_information(settings, request_sc, &mut ui)?;
-
-        let aare = AAREapdu {
-            application_context_name: settings.app_context,
-            result: AssociationResult::Accepted,
-            // HLS success: acse-service-user authentication-required (0x0E).
-            result_source_diagnostic: AssociateSourceDiagnostic::ServiceUser(
-                AcseServiceUser::AuthenticationRequired,
-            ),
-            responding_ap_title: Some(&server_title),
-            responding_ae_qualifier: None,
-            responding_ap_invocation_id: None,
-            responding_ae_invocation_id: None,
-            responder_acse_requirements: Some(&[0x07, 0x80]),
-            mechanism_name: Some(MechanismName::HighLevelSecurityGmac),
-            responding_authentication_value: Some(AuthenticationValue::CharString(
-                &stoc[..stoc_len],
-            )),
-            user_information: Some(&ui[..ui_len]),
-        };
-        let encoded = {
-            let n = {
-                let mut buf = ByteBuffer::new(tx.as_bytes_mut());
-                if buf.set_pos(WPDU_HEADER_LEN).is_ok() {
-                    aare.put(&mut buf).ok()
-                } else {
-                    None
-                }
-            };
-            n.filter(|&n| tx.set_pos(WPDU_HEADER_LEN + n).is_ok())
-        };
-        let Some(n) = encoded else {
-            debug_assert!(false, "AARE does not fit into tx");
-            hls.clear(settings);
-            *settings = Settings::new();
-            return None;
-        };
-
-        // Claim a pool slot until pass 3/4 (released on success/failure, RLRQ or
-        // disconnect).
-        if !hls.start(settings, MechanismName::HighLevelSecurityGmac as u8) {
-            return reject_aarq(
-                settings,
-                tx,
-                AssociationResult::RejectedTransient,
-                AssociateSourceDiagnostic::ServiceProvider(AcseServiceProvider::NoReasonGiven),
-                UserInformation::None,
-                response_allowed,
-            );
-        }
-        let handshake = hls.state_mut(settings).expect("HLS slot allocated above");
-        handshake.ctos.set(ctos);
-        handshake.stoc.set(&stoc[..stoc_len]);
-        settings.state = AssociationState::Associating;
-        if response_allowed {
-            Some(n)
-        } else {
-            None
-        }
     }
 
     /// Get-Request (Normal or Next) → Get-Response in session.tx.
@@ -5380,17 +5373,9 @@ impl<const N: usize> LogicalDevice<N> {
                     // A value being read with `get-response-with-datablock` must stay
                     // stable until the transfer completes: reject a SET of the same
                     // attribute as a temporary failure (the client retries after).
-                    //
-                    // TODO: this guard is per-AA (the block state lives in the
-                    // shared `BlockPool`): a SET of the same (shared) attribute from
-                    // ANOTHER association can still change the value mid-transfer. The
-                    // pool is device-wide, so a cross-AA check of the descriptors under
-                    // transfer is now possible if needed — think about it.
-                    if pools
-                        .blocks
-                        .state(settings)
-                        .is_some_and(|block| block.descriptor == descriptor)
-                    {
+                    // The block pool is device-wide, so this covers a SET from *any*
+                    // association, not only the one that started the transfer.
+                    if pools.blocks.is_in_flight(descriptor) {
                         (invoke, DataAccessResult::TemporaryFailure)
                     } else {
                         let class_id = ClassId::from_u16(descriptor.class_id)
@@ -5522,7 +5507,7 @@ impl<const N: usize> LogicalDevice<N> {
         // current association is allowed; outside it that method is not callable.
         let is_reply = object.class_id() == ClassId::AssociationLn
             && method_id == METHOD_REPLY_TO_HLS_AUTHENTICATION;
-        if settings.state == AssociationState::Associating {
+        if settings.state.assoc() == AssociationState::Associating {
             if !is_reply || index as u8 != settings.assoc_idx {
                 return Err(ActionResult::ScopeOfAccessViolated);
             }
@@ -5540,6 +5525,9 @@ impl<const N: usize> LogicalDevice<N> {
             (ClassId::SecuritySetup, METHOD_KEY_TRANSFER) => {
                 self.key_transfer(settings, index, params)
             }
+            (ClassId::SecuritySetup, METHOD_SECURITY_ACTIVATE) => {
+                self.security_activate(settings, index, params)
+            }
             // A registry entry without a handler: a configuration defect, not a
             // client error. `has_handler` guarantees this is unreachable for a
             // consistent registry (checked by `every_registry_method_has_handler`).
@@ -5553,6 +5541,7 @@ impl<const N: usize> LogicalDevice<N> {
     /// Serve one xDLMS request: read a WPDU into session.rx, process
     /// ([`LogicalDevice::process_request`]) and send the response from session.tx.
     /// Association release frees the AA slot; the last one closes the connection.
+    #[allow(dead_code)]
     #[cfg(any(feature = "tcp", feature = "ble"))]
     async fn handle_request<
         C: Channel<Frame = Wrapper>,
@@ -5568,28 +5557,17 @@ impl<const N: usize> LogicalDevice<N> {
         let (received, apdu_len) = channel.read(session.rx_mut()).await?;
         session.set_rx_len(apdu_len);
 
-        let send = {
+        let result = {
             let (associations, _transport_ref, rx, tx) = session.parts();
-            self.process_request(associations, rx, tx, received, pools)?
+            self.process_request(associations, rx, tx, received, pools)
         };
-
-        if send {
+        // Wipe the request plaintext before writing the response: a write error
+        // (or a processing error) must not leave decrypted data behind.
+        session.clear_rx();
+        if result? {
             channel.write(session.tx()).await?;
         }
-        session.clear_rx();
         Ok(())
-    }
-
-    #[cfg(any(feature = "optical", feature = "tcp", feature = "ble"))]
-    fn release(&mut self, media: Media) {
-        match media {
-            #[cfg(feature = "optical")]
-            Media::Optical => self.optical_pool.free(),
-            #[cfg(feature = "tcp")]
-            Media::Tcp => self.tcp_pool.free(),
-            #[cfg(feature = "ble")]
-            Media::Ble => self.ble_pool.free(),
-        }
     }
 }
 
@@ -5600,11 +5578,12 @@ impl LogicalDevice<3> {
     pub fn new(
         objects: &'static [&'static dyn InterfaceClass],
         attrs: &'static [AttrDesc],
+        methods: &'static [MethodDesc],
         codecs: &'static [&'static dyn Codec],
         mutable: &'static mut [Option<&'static mut dyn Codec>],
         server_sap: u16,
     ) -> Self {
-        Self::with_capacity(objects, attrs, codecs, mutable, server_sap)
+        Self::with_capacity(objects, attrs, methods, codecs, mutable, server_sap)
     }
 }
 
@@ -5681,129 +5660,6 @@ fn parse_protected_framing(apdu: &[u8], general: bool) -> Option<(usize, usize, 
             return None;
         }
         Some((pos, clen, None))
-    }
-}
-
-/// The security-control byte and invocation counter of a ciphered
-/// `glo-initiateRequest` (`0x21`, AARQ user-information), or `None` if `ui` is not one.
-#[cfg(all(any(feature = "tcp", feature = "ble"), feature = "hls-gmac"))]
-fn ciphered_initiate_header(ui: &[u8]) -> Option<(u8, u32)> {
-    if ui.first() != Some(&0x21) {
-        return None;
-    }
-    let (start, len, _) = parse_protected_framing(ui, false)?;
-    if len < 5 {
-        return None;
-    }
-    let ic = u32::from_be_bytes([ui[start + 1], ui[start + 2], ui[start + 3], ui[start + 4]]);
-    Some((ui[start], ic))
-}
-
-/// Expanded `AAREapdu::put` tags: we encode the AARE straight into tx, without
-/// an intermediate struct and without a scratch buffer for user-information.
-#[cfg(any(feature = "tcp", feature = "ble"))]
-const AARE_TAG: Tag = Tag {
-    class: Class::Application,
-    number: 1,
-    constructed: true,
-};
-#[cfg(any(feature = "tcp", feature = "ble"))]
-const CTX_NAME_TAG: Tag = Tag {
-    class: Class::Context,
-    number: 1,
-    constructed: true,
-};
-#[cfg(any(feature = "tcp", feature = "ble"))]
-const UI_TAG: Tag = Tag {
-    class: Class::Context,
-    number: 30,
-    constructed: true,
-};
-
-/// user-information encoded inline.
-#[cfg(any(feature = "tcp", feature = "ble"))]
-enum UserInformation<'a> {
-    /// No field.
-    None,
-    /// `dlms-version-too-low` → ConfirmedServiceError.
-    Error(ConfirmedServiceError),
-    /// Successful association → InitiateResponse.
-    Response(InitiateResponse),
-    /// Already-encoded user-information APDU — used for a ciphered AA, where the
-    /// field carries a `glo-initiateResponse` (`0x28`) instead of a plain
-    /// `InitiateResponse` (Green Book 9.2.7.2.4.6).
-    Raw(&'a [u8]),
-}
-
-/// Expanded `AAREapdu::put`: the AARE straight into `buf`, user-information inline.
-#[cfg(any(feature = "tcp", feature = "ble"))]
-fn put_aare<B: WriteBuf>(
-    buf: &mut B,
-    ctx_name: ApplicationContextName,
-    result: AssociationResult,
-    diagnostic: AssociateSourceDiagnostic,
-    ui: UserInformation<'_>,
-) -> cosempdu::Result<usize> {
-    with_content(buf, &AARE_TAG, |b| {
-        let mut written = 0usize;
-        written += with_content(b, &CTX_NAME_TAG, |ib| {
-            with_content(ib, &Tag::universal(UniversalTag::ObjectIdentifier), |o| {
-                ctx_name.put(o)
-            })
-        })?;
-        written += result.put(b)?;
-        written += diagnostic.put(b)?;
-        match ui {
-            UserInformation::None => {}
-            UserInformation::Error(cse) => {
-                written += with_content(b, &UI_TAG, |explicit| {
-                    with_content(explicit, &Tag::universal(UniversalTag::OctetString), |o| {
-                        cse.put(o)
-                    })
-                })?;
-            }
-            UserInformation::Response(resp) => {
-                written += with_content(b, &UI_TAG, |explicit| {
-                    with_content(explicit, &Tag::universal(UniversalTag::OctetString), |o| {
-                        resp.put(o)
-                    })
-                })?;
-            }
-            UserInformation::Raw(bytes) => {
-                written += with_content(b, &UI_TAG, |explicit| {
-                    with_content(explicit, &Tag::universal(UniversalTag::OctetString), |o| {
-                        Ok(o.write(bytes)?)
-                    })
-                })?;
-            }
-        }
-        Ok(written)
-    })
-}
-
-/// Reject the proposed AA: write the AARE (echoing the proposed application
-/// context) and leave the session clean.
-///
-/// Only an *established* association may keep negotiated state in [`Settings`], so
-/// a rejection resets them with [`Settings::new`]. If the AARE cannot be encoded
-/// the APDU is dropped (`None`) — the state is still clean and the client falls
-/// back to its own time-out. `None` is also returned for an unconfirmed AA
-/// (`response_allowed == false`): the AARE is encoded but must not be sent.
-#[cfg(any(feature = "tcp", feature = "ble"))]
-fn reject_aarq(
-    settings: &mut Settings,
-    tx: &mut ArrayBuffer<TX_BUF>,
-    result: AssociationResult,
-    diagnostic: AssociateSourceDiagnostic,
-    ui: UserInformation<'_>,
-    response_allowed: bool,
-) -> Option<usize> {
-    let n = put_aare(tx, settings.app_context, result, diagnostic, ui).ok();
-    *settings = Settings::new();
-    if response_allowed {
-        n
-    } else {
-        None
     }
 }
 
@@ -5916,60 +5772,6 @@ fn service_outcome(
     Ok(build_exception_response(tx, state_error, service_error))
 }
 
-/// RLRQ → RLRE: confirm the association release.
-///
-/// `Some(n)` — an `n`-byte RLRE is written into `tx`, the release is confirmed on
-/// the wire and the session becomes `Disconnecting`.
-///
-/// `None` — no response is sent (`process_request` suppresses it) and the session
-/// `None` — no response is sent (`process_request` suppresses it) and the session
-/// state is left untouched: the APDU was discarded (not an RLRQ, no AA established,
-/// or the RLRE cannot be encoded). In both cases the AA stays as it is and the
-/// client confirms the release locally by its own time-out (Green Book 9.3.3 lists
-/// that `.confirm` variant explicitly).
-#[cfg(any(feature = "tcp", feature = "ble"))]
-fn handle_release(
-    settings: &mut Settings,
-    apdu: &[u8],
-    tx: &mut ArrayBuffer<TX_BUF>,
-) -> Option<usize> {
-    // A release outside an established AA is meaningless: the frame carries the
-    // wPort of a non-associated client (it was dispatched from a throw-away Idle
-    // context) — there is nothing to release and nothing to confirm.
-    if settings.state == AssociationState::Idle {
-        return None;
-    }
-
-    // Green Book 9.3.3: the release `.indication` is generated only for an RLRQ
-    // that can be interpreted. Anything else (undecodable BER, another ACSE PDU)
-    // is silently discarded: no `.indication`, no RLRE, the AA stays established.
-    match ACSEApdu::get(&mut Reader::new(apdu)) {
-        Ok(ACSEApdu::Rlrq(_)) => {}
-        _ => return None,
-    }
-
-    // RLRE (APDU, reason normal) into tx (the WPDU-header offset was made in process_request).
-    let rlre = RLREapdu {
-        reason: Some(ReleaseResponseReason::Normal),
-        user_information: None,
-    };
-    match rlre.put(tx) {
-        // Encoded: the release is confirmed on the wire and the session ends.
-        Ok(n) => {
-            settings.state = AssociationState::Disconnecting;
-            Some(n)
-        }
-        // The reply cannot be produced, so the APDU is dropped (like an undecodable
-        // RLRQ): the AA stays as it is and the client confirms the release locally
-        // by its own time-out (9.3.3). Unreachable in practice — an RLRE is 5 bytes
-        // written from position `WPDU_HEADER_LEN` (8) into `TX_BUF` (1032).
-        Err(_) => {
-            debug_assert!(false, "RLRE does not fit into tx");
-            None
-        }
-    }
-}
-
 /// Streaming SET handle: keeps the decoder over the attribute sink while
 /// value blocks are being received.
 pub struct StreamingSet<'s> {
@@ -5987,6 +5789,23 @@ impl<'s> StreamingSet<'s> {
     pub fn finish(&mut self) -> Result<(), Error> {
         self.decoder.finish()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod secret_wipe_tests {
+    use super::*;
+
+    #[test]
+    fn security_keys_wipe_zeroes_material() {
+        let mut keys = SecurityKeys {
+            kek: [1; 16],
+            guek: [2; 16],
+            gbek: [3; 16],
+            gak: [4; 16],
+        };
+        keys.wipe();
+        assert_eq!(keys, SecurityKeys::new());
     }
 }
 
@@ -6104,6 +5923,7 @@ mod tests {
                 LogicalDevice::new(
                     OBJECTS,
                     &*core::ptr::addr_of!(ATTR_BUF),
+                    &[],
                     &*core::ptr::addr_of!(CODEC_BUF),
                     $mutable,
                     SERVER_SAP,
@@ -6155,6 +5975,213 @@ mod tests {
             .put(buf)
             .map_err(|_| DataAccessResult::HardwareFault)?;
         Ok(())
+    }
+
+    /// In-memory [`Nvm`] for persistence tests (heap is fine under `cfg(test)`).
+    /// The backing bytes and the commit counter are shared via `Arc`, so a test
+    /// can inspect the persisted image and reuse it for a second server.
+    struct MemNvm {
+        data: std::sync::Arc<std::sync::Mutex<std::vec::Vec<u8>>>,
+        commits: std::sync::Arc<core::sync::atomic::AtomicUsize>,
+    }
+
+    impl Nvm for MemNvm {
+        fn load(&mut self, offset: usize, buf: &mut [u8]) -> Result<(), Error> {
+            let data = self.data.lock().unwrap();
+            let available = data.len().saturating_sub(offset).min(buf.len());
+            if available > 0 {
+                buf[..available].copy_from_slice(&data[offset..offset + available]);
+            }
+            buf[available..].fill(0xFF);
+            Ok(())
+        }
+
+        fn save(&mut self, offset: usize, buf: &[u8]) -> Result<(), Error> {
+            let mut data = self.data.lock().unwrap();
+            if data.len() < offset + buf.len() {
+                data.resize(offset + buf.len(), 0xFF);
+            }
+            data[offset..offset + buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+
+        fn commit(&mut self) -> Result<(), Error> {
+            self.commits
+                .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Leak a [`MemNvm`] sharing `data`/`commits` as a `'static` backend.
+    fn leak_nvm(
+        data: &std::sync::Arc<std::sync::Mutex<std::vec::Vec<u8>>>,
+        commits: &std::sync::Arc<core::sync::atomic::AtomicUsize>,
+    ) -> &'static mut dyn Nvm {
+        std::boxed::Box::leak(std::boxed::Box::new(MemNvm {
+            data: std::sync::Arc::clone(data),
+            commits: std::sync::Arc::clone(commits),
+        }))
+    }
+
+    const PERSIST_SLOT_LEN: usize = 32;
+
+    #[test]
+    fn persistent_attributes_flush_and_reload() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        static ATTRS: [AttrSpec; 1] = [AttrSpec {
+            key: AttributeKey::new(REG_OBJ.obis, 2),
+            access: RW,
+            kind: AttrKind::Persistent(0),
+        }];
+        static mut VALUE: DoubleLongUnsigned = DoubleLongUnsigned(7);
+        static mut MUT: [Option<&'static mut dyn Codec>; 1] = [None];
+        static mut VALUE2: DoubleLongUnsigned = DoubleLongUnsigned(7);
+        static mut MUT2: [Option<&'static mut dyn Codec>; 1] = [None];
+
+        let key = AttributeKey::new(REG_OBJ.obis, 2);
+        let data = Arc::new(Mutex::new(std::vec::Vec::new()));
+        let commits = Arc::new(AtomicUsize::new(0));
+
+        let mut server = {
+            unsafe {
+                MUT[0] = Some(&mut *core::ptr::addr_of_mut!(VALUE));
+            }
+            test_device!(&ATTRS, &mut *core::ptr::addr_of_mut!(MUT))
+        };
+        server.set_nvm_persistent(leak_nvm(&data, &commits), 0x100, PERSIST_SLOT_LEN);
+
+        // A blank record keeps the factory default.
+        let mut scratch = [0u8; PERSIST_SLOT_LEN];
+        server.load_persistent(&mut scratch).unwrap();
+        // SET marks the slot dirty; one flush writes it with a single commit.
+        set_data(
+            &mut server,
+            ClassId::Register,
+            key,
+            &Settings::configurator(),
+            &Data::DoubleLongUnsigned(42),
+        )
+        .unwrap();
+        server.flush_persistent(&mut scratch).unwrap();
+        assert_eq!(commits.load(Ordering::SeqCst), 1);
+        // Nothing changed since: no further write/commit.
+        server.flush_persistent(&mut scratch).unwrap();
+        assert_eq!(commits.load(Ordering::SeqCst), 1);
+
+        // A fresh server (factory default 7) restores the persisted 42.
+        let mut server2 = {
+            unsafe {
+                MUT2[0] = Some(&mut *core::ptr::addr_of_mut!(VALUE2));
+            }
+            test_device!(&ATTRS, &mut *core::ptr::addr_of_mut!(MUT2))
+        };
+        server2.set_nvm_persistent(leak_nvm(&data, &commits), 0x100, PERSIST_SLOT_LEN);
+        server2.load_persistent(&mut scratch).unwrap();
+
+        let mut buf = [0u8; 16];
+        let mut b = ByteBuffer::new(&mut buf);
+        put(
+            &server2,
+            ClassId::Register,
+            key,
+            &Settings::configurator(),
+            &mut b,
+        )
+        .unwrap();
+        assert_eq!(&b.as_bytes()[..b.pos()], &[0x06, 0, 0, 0, 42]);
+    }
+
+    #[test]
+    fn persistent_attributes_reject_corrupt_record() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        static ATTRS: [AttrSpec; 1] = [AttrSpec {
+            key: AttributeKey::new(REG_OBJ.obis, 2),
+            access: RW,
+            kind: AttrKind::Persistent(0),
+        }];
+        static mut VALUE: DoubleLongUnsigned = DoubleLongUnsigned(7);
+        static mut MUT: [Option<&'static mut dyn Codec>; 1] = [None];
+        static mut VALUE2: DoubleLongUnsigned = DoubleLongUnsigned(7);
+        static mut MUT2: [Option<&'static mut dyn Codec>; 1] = [None];
+
+        let key = AttributeKey::new(REG_OBJ.obis, 2);
+        let data = Arc::new(Mutex::new(std::vec::Vec::new()));
+        let commits = Arc::new(AtomicUsize::new(0));
+        let mut scratch = [0u8; PERSIST_SLOT_LEN];
+
+        let mut server = {
+            unsafe {
+                MUT[0] = Some(&mut *core::ptr::addr_of_mut!(VALUE));
+            }
+            test_device!(&ATTRS, &mut *core::ptr::addr_of_mut!(MUT))
+        };
+        server.set_nvm_persistent(leak_nvm(&data, &commits), 0x100, PERSIST_SLOT_LEN);
+        set_data(
+            &mut server,
+            ClassId::Register,
+            key,
+            &Settings::configurator(),
+            &Data::DoubleLongUnsigned(42),
+        )
+        .unwrap();
+        server.flush_persistent(&mut scratch).unwrap();
+        assert_eq!(commits.load(Ordering::SeqCst), 1);
+
+        // Flip a payload byte: the CRC must reject the record, so the fresh
+        // server keeps its factory default instead of decoding garbage.
+        {
+            let mut image = data.lock().unwrap();
+            image[0x100 + NVM_ATTR_HEADER] ^= 0xFF;
+        }
+        let mut server2 = {
+            unsafe {
+                MUT2[0] = Some(&mut *core::ptr::addr_of_mut!(VALUE2));
+            }
+            test_device!(&ATTRS, &mut *core::ptr::addr_of_mut!(MUT2))
+        };
+        server2.set_nvm_persistent(leak_nvm(&data, &commits), 0x100, PERSIST_SLOT_LEN);
+        server2.load_persistent(&mut scratch).unwrap();
+
+        let mut buf = [0u8; 16];
+        let mut b = ByteBuffer::new(&mut buf);
+        put(
+            &server2,
+            ClassId::Register,
+            key,
+            &Settings::configurator(),
+            &mut b,
+        )
+        .unwrap();
+        assert_eq!(&b.as_bytes()[..b.pos()], &[0x06, 0, 0, 0, 7]);
+    }
+
+    #[test]
+    fn persistent_dirty_bitmap_tracks_many_slots() {
+        static EMPTY: [AttrSpec; 0] = [];
+        let mut server = test_device!(&EMPTY, &mut *core::ptr::addr_of_mut!(NO_MUT));
+
+        // Every tracked bit is independent across the 256-slot bitmap.
+        for slot in [0u16, 63, 64, 100, 199, 200, 255] {
+            assert!(!server.is_persistent_dirty(slot as usize));
+            server.mark_persistent_dirty(slot);
+            assert!(server.is_persistent_dirty(slot as usize), "slot {slot}");
+            assert!(!server.attrs_dirty_all);
+        }
+        assert!(!server.is_persistent_dirty(1));
+        assert!(server.any_persistent_dirty());
+
+        // Outside the bitmap: fall back to a full rewrite.
+        server.mark_persistent_dirty(256);
+        assert!(server.attrs_dirty_all);
+        assert!(server.is_persistent_dirty(1000));
+
+        server.clear_persistent_dirty();
+        assert!(!server.any_persistent_dirty());
+        assert!(!server.is_persistent_dirty(0));
     }
 
     #[test]
@@ -6324,7 +6351,7 @@ mod tests {
         let key = AttributeKey::new(ObisCode::ACTIVE_ENERGY_IMPORT_TOTAL, 2);
         let descriptor = descriptor(ClassId::Register, key);
         let mut ctx = Settings::public();
-        ctx.state = AssociationState::Associated;
+        ctx.state.set_assoc(AssociationState::Associated);
 
         // Full encoding in one normal response (large buffer).
         let mut full_buf = [0u8; 2100];
@@ -7070,9 +7097,8 @@ mod tests {
     /// advertise services that answer `RequestError::NotSupported` (Green Book
     /// 9.4.6.1).
     #[test]
-    fn supported_conformance_advertises_only_implemented_services() {
-        let device = test_device!(&[] as &[AttrSpec], &mut *core::ptr::addr_of_mut!(NO_MUT));
-        let c = device.supported_conformance();
+    fn server_conformance_advertises_only_implemented_services() {
+        let c = SERVER_CONFORMANCE;
 
         // `general-glo` / `general-ded` are compiled only with `hls-gmac`.
         assert_eq!(c.is_general_protection(), cfg!(feature = "hls-gmac"));
@@ -7099,6 +7125,63 @@ mod tests {
         assert!(!c.is_priority_mgmt_supported());
         assert!(!c.is_event_notification());
         assert!(!c.is_data_notification());
+
+        // `offered_conformance` gates `general_protection` on the AA ciphering.
+        assert!(
+            !offered_conformance(&Conformances::ALL, &Settings::public()).is_general_protection()
+        );
+        let mut ciphered = Settings::public();
+        ciphered.app_context = ApplicationContextName::LogicalNameCiphering;
+        assert_eq!(
+            offered_conformance(&Conformances::ALL, &ciphered).is_general_protection(),
+            cfg!(feature = "hls-gmac")
+        );
+    }
+
+    /// The offered conformance is derived from the actual attribute/method access
+    /// of the AA level (and authentication): a level with no writable attribute is
+    /// not offered SET, and a method callable only by the authenticated
+    /// configurator yields ACTION only for that context.
+    #[test]
+    fn offered_conformance_follows_access() {
+        static ATTRS: [AttrDesc; 1] = [AttrDesc {
+            key: AttrKey {
+                object: 0,
+                attribute_id: 2,
+            },
+            access: Access::new(
+                AttributeAccessMode::ReadOnly,
+                AttributeAccessMode::ReadOnly,
+                AttributeAccessMode::ReadOnly,
+            ),
+            kind: RomKind::Static(0),
+        }];
+        static METHODS: [MethodDesc; 1] = [MethodDesc {
+            key: MethodDescKey {
+                object: 0,
+                method_id: 1,
+            },
+            access: MethodAccess::new(
+                MethodAccessMode::NoAccess,
+                MethodAccessMode::NoAccess,
+                MethodAccessMode::AuthenticatedAccess,
+            ),
+        }];
+
+        let table = offered_conformance_table(&ATTRS, &METHODS);
+
+        // Read-only attribute: GET for everyone, never SET.
+        let public = Settings::public();
+        let c = offered_conformance(&table, &public);
+        assert!(c.is_get());
+        assert!(!c.is_set());
+        // The only method needs the authenticated configurator.
+        assert!(!c.is_action());
+
+        let mut configurator = Settings::configurator();
+        assert!(!offered_conformance(&table, &configurator).is_action());
+        configurator.state.set_authenticated(true);
+        assert!(offered_conformance(&table, &configurator).is_action());
     }
 
     #[test]
@@ -7117,6 +7200,7 @@ mod tests {
         let server = LogicalDevice::new(
             OBJECTS,
             &ROM_ATTRS,
+            &[],
             &ROM_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -7245,11 +7329,11 @@ mod tests {
         let server = LogicalDevice::new(
             OBJECTS,
             &ROM_ATTRS,
+            &METHODS,
             &ROM_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
-        )
-        .with_methods(&METHODS);
+        );
 
         let public = server
             .find_object(ClassId::AssociationLn.as_u16(), &ASSOC_LN_PUBLIC_OBIS)
@@ -7322,15 +7406,16 @@ mod tests {
             crate::merge_attrs::<{ crate::ATTRS.len() }>(&[], crate::OBJECTS, &[], crate::ATTRS);
         static ROM_CODECS: [&dyn Codec; crate::DEFAULT_STATIC_ATTR_COUNT] =
             crate::merge_codecs::<{ crate::DEFAULT_STATIC_ATTR_COUNT }>(&[], crate::ATTRS);
-        static mut TITLE_CELL: OctetStringSized<8> = OctetStringSized([0u8; 8]);
+        static mut POLICY: Enum = Enum(0);
         static mut MUT: [Option<&'static mut dyn Codec>; 2] = [None, None];
         unsafe {
-            MUT[1] = Some(&mut *core::ptr::addr_of_mut!(TITLE_CELL));
+            MUT[1] = Some(&mut *core::ptr::addr_of_mut!(POLICY));
         }
 
         let mut server = LogicalDevice::new(
             OBJECTS,
             &ROM_ATTRS,
+            &[],
             &ROM_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(MUT) },
             SERVER_SAP,
@@ -7381,9 +7466,13 @@ mod tests {
             Err(DataAccessResult::ScopeOfAccessViolated)
         ));
 
-        // Write side: both Security setup attributes are not SET-able at all
-        // (`Static`/`Dynamic`/`Computed`), so the denial is kind-based for every
-        // level; a write access mode would matter only for a `Persistent` attribute.
+        // Write side: `security_policy` is `Persistent` but read-only for SET
+        // (only the `security_activate` method changes it), so the denial is
+        // access-based; `title` is `Computed` (kind-based).
+        assert!(matches!(
+            server.stream_set(ClassId::SecuritySetup, policy, &Settings::configurator()),
+            Err(DataAccessResult::ScopeOfAccessViolated)
+        ));
         assert!(matches!(
             server.stream_set(ClassId::SecuritySetup, title, &reader),
             Err(DataAccessResult::ReadWriteDenied)
@@ -7392,6 +7481,53 @@ mod tests {
             server.stream_set(ClassId::SecuritySetup, title, &Settings::configurator()),
             Err(DataAccessResult::ReadWriteDenied)
         ));
+    }
+
+    /// During HLS authentication (`Associating`, after Pass 2) the server grants
+    /// access only to `reply_to_HLS_authentication` (ACTION); GET/SET are not
+    /// allowed until the AA is established (Green Book 9.2.2.2.2.4).
+    #[cfg(any(feature = "tcp", feature = "ble"))]
+    #[test]
+    fn get_set_are_rejected_during_hls_authentication() {
+        static EMPTY: [AttrSpec; 0] = [];
+        static mut NO_MUT_LOCAL: [Option<&'static mut dyn Codec>; 0] = [];
+        let mut server = test_device!(&EMPTY, &mut *core::ptr::addr_of_mut!(NO_MUT_LOCAL));
+
+        let mut settings = Settings::configurator();
+        settings
+            .state
+            .set_assoc(crate::AssociationState::Associating);
+        let mut pools = Pools::<3, 3, 3>::new();
+
+        // 0xC0 = Get-Request, 0xC1 = Set-Request.
+        for tag in [0xC0u8, 0xC1u8] {
+            let mut apdu = [tag];
+            let mut tx = cosempdu::buffer::ArrayBuffer::<{ crate::TX_BUF }>::new();
+            let n = server
+                .dispatch(
+                    &mut settings,
+                    &mut apdu,
+                    &mut tx,
+                    0x30,
+                    false,
+                    0,
+                    &mut pools,
+                )
+                .unwrap()
+                .unwrap();
+            let exc = cosempdu::apdu::ExceptionResponse::get(&mut cosempdu::buffer::Reader::new(
+                &tx.as_bytes()[..n],
+            ))
+            .unwrap();
+            assert_eq!(
+                exc.state_error,
+                cosempdu::apdu::StateError::ServiceNotAllowed
+            );
+            assert_eq!(
+                exc.service_error,
+                cosempdu::apdu::ServiceError_::OperationNotPossible
+            );
+        }
     }
 
     /// `object_list` advertises only objects that the level can access at all.
@@ -7410,6 +7546,7 @@ mod tests {
         let server = LogicalDevice::new(
             OBJECTS,
             &ROM_ATTRS,
+            &[],
             &ROM_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -7469,6 +7606,7 @@ mod tests {
         let mut server = LogicalDevice::new(
             OBJECTS,
             &ROM_ATTRS,
+            &[],
             &ROM_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -7519,7 +7657,8 @@ mod tests {
     }
 
     /// `application_context_name` (attr 4): the current/base association uses the
-    /// negotiated context; a foreign one infers ciphering from attr 9.
+    /// negotiated context; a foreign one reports its configured context (stored on
+    /// the [`AssociationLn`] instance).
     #[test]
     fn server_get_application_context_name() {
         static OBJECTS: &[&dyn InterfaceClass] =
@@ -7532,6 +7671,7 @@ mod tests {
         let mut server = LogicalDevice::new(
             OBJECTS,
             &ROM_ATTRS,
+            &[],
             &ROM_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -7653,6 +7793,7 @@ mod tests {
         let mut server = LogicalDevice::new(
             OBJECTS,
             &ROM_ATTRS,
+            &[],
             &ROM_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -7671,7 +7812,7 @@ mod tests {
             .find_object(ClassId::AssociationLn.as_u16(), &ASSOC_LN_CONFIGURATOR_OBIS)
             .unwrap()
             .0 as u8;
-        ctx.state = AssociationState::Associated;
+        ctx.state.set_assoc(AssociationState::Associated);
 
         let mut tx = [0u8; 128];
         let n = {
@@ -7799,7 +7940,7 @@ mod tests {
                 assert_eq!(
                     r.as_bytes(),
                     ctx_info(
-                        server.supported_conformance().0,
+                        SERVER_CONFORMANCE.0,
                         ctx.max_receive_pdu(),
                         ctx.max_send_pdu()
                     )
@@ -7871,6 +8012,7 @@ mod tests {
         let mut server = LogicalDevice::new(
             OBJECTS,
             &ROM_ATTRS,
+            &[],
             &ROM_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(MUT) },
             SERVER_SAP,
@@ -7890,17 +8032,31 @@ mod tests {
             .find_object(ClassId::AssociationLn.as_u16(), &ASSOC_LN_CONFIGURATOR_OBIS)
             .unwrap()
             .0 as u8;
-        ctx.state = AssociationState::Associated;
+        ctx.state.set_assoc(AssociationState::Associated);
 
-        // Full A-XDR `xDLMS_context_info` (19 bytes).
+        // Full A-XDR `xDLMS_context_info` (19 bytes). The receive size follows
+        // the compiled APDU capability (1024 or 2048).
+        let max_receive = ctx.max_receive_pdu().to_be_bytes();
         let expected = [
-            0x02, 0x06, // structure {6}
-            0x04, 0x18, 0x11, 0x22, 0x33, // bit-string 24
-            0x12, 0x04, 0x00, // long-unsigned 1024
-            0x12, 0x04, 0xB0, // long-unsigned 1200
-            0x11, 0x06, // unsigned 6
-            0x0F, 0x00, // integer 0
-            0x09, 0x00, // empty octet-string
+            0x02,
+            0x06, // structure {6}
+            0x04,
+            0x18,
+            0x11,
+            0x22,
+            0x33, // bit-string 24
+            0x12,
+            max_receive[0],
+            max_receive[1], // long-unsigned max receive
+            0x12,
+            0x04,
+            0xB0, // long-unsigned 1200
+            0x11,
+            0x06, // unsigned 6
+            0x0F,
+            0x00, // integer 0
+            0x09,
+            0x00, // empty octet-string
         ];
 
         let mut assembled = [0u8; 32];
@@ -8004,6 +8160,7 @@ mod tests {
         let mut server = LogicalDevice::new(
             OBJECTS,
             &ROM_ATTRS,
+            &[],
             &ROM_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(MUT) },
             SERVER_SAP,
@@ -8022,7 +8179,7 @@ mod tests {
             .find_object(ClassId::AssociationLn.as_u16(), &ASSOC_LN_CONFIGURATOR_OBIS)
             .unwrap()
             .0 as u8;
-        ctx.state = AssociationState::Associated;
+        ctx.state.set_assoc(AssociationState::Associated);
 
         // 1) Whole value in one normal response (large buffer).
         let mut big = [0u8; 1024];
@@ -8130,6 +8287,7 @@ mod tests {
         let mut server = LogicalDevice::new(
             OBJECTS,
             &ROM_ATTRS,
+            &[],
             &ROM_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(MUT) },
             SERVER_SAP,
@@ -8147,7 +8305,7 @@ mod tests {
             .find_object(ClassId::AssociationLn.as_u16(), &ASSOC_LN_CONFIGURATOR_OBIS)
             .unwrap()
             .0 as u8;
-        ctx.state = AssociationState::Associated;
+        ctx.state.set_assoc(AssociationState::Associated);
 
         // Block 0 (small buffer): not last.
         let mut tx = [0u8; 20];
@@ -8270,6 +8428,7 @@ mod tests {
         let mut server = LogicalDevice::<3>::with_capacity(
             OBJECTS,
             &ROM_ATTRS,
+            &[],
             &ROM_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(MUT) },
             SERVER_SAP,
@@ -8291,7 +8450,7 @@ mod tests {
         for ctx in [&mut a, &mut b] {
             ctx.tx_max = 1200;
             ctx.assoc_idx = assoc_idx;
-            ctx.state = AssociationState::Associated;
+            ctx.state.set_assoc(AssociationState::Associated);
         }
 
         // AA A takes the only slot (the small buffer forces a block transfer).
@@ -8388,6 +8547,7 @@ mod tests {
         let mut server = LogicalDevice::new(
             OBJECTS,
             &ROM_ATTRS,
+            &[],
             &ROM_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(SECRETS) },
             SERVER_SAP,
@@ -8399,7 +8559,7 @@ mod tests {
         // The owning level reads its own secret after authentication; SET is
         // denied — the value is changed through method 2 (see the ACTION test).
         let mut reader = Settings::reader();
-        reader.authenticated = true;
+        reader.state.set_authenticated(true);
         assert!(server
             .lookup_value(descriptor(ClassId::AssociationLn, reader_secret), &reader)
             .is_ok());
@@ -8409,7 +8569,7 @@ mod tests {
         ));
 
         let mut configurator = Settings::configurator();
-        configurator.authenticated = true;
+        configurator.state.set_authenticated(true);
         assert!(server
             .lookup_value(
                 descriptor(ClassId::AssociationLn, config_secret),
@@ -8473,6 +8633,7 @@ mod tests {
         let mut server = LogicalDevice::new(
             OBJECTS,
             &ROM_ATTRS,
+            &[],
             &ROM_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(SECRETS) },
             SERVER_SAP,
@@ -8488,7 +8649,7 @@ mod tests {
         let key = AssociationLn::new(ASSOC_LN_BASE_OBIS).secret();
         let mut ctx = Settings::reader();
         ctx.assoc_idx = reader_idx;
-        ctx.authenticated = true;
+        ctx.state.set_authenticated(true);
         assert!(matches!(
             server.stream_set(ClassId::AssociationLn, key, &ctx),
             Err(DataAccessResult::ScopeOfAccessViolated)
@@ -8553,6 +8714,7 @@ mod tests {
         let server = LogicalDevice::new(
             OBJECTS,
             &ROM_ATTRS,
+            &[],
             &ROM_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -8562,7 +8724,7 @@ mod tests {
         ctx.assoc_idx = server.object_index(&ASSOC_LN_CONFIGURATOR_OBIS).unwrap() as u8;
         ctx.tx_max = 1200;
         ctx.conformance = Conformance([0x11, 0x22, 0x33]);
-        ctx.state = AssociationState::Associated;
+        ctx.state.set_assoc(AssociationState::Associated);
 
         // One value per variant. The exhaustive `match` below is the guard: a new
         // `ComputedKind` variant breaks it instead of silently escaping the test.
@@ -8578,7 +8740,7 @@ mod tests {
             ComputedKind::ClientSystemTitle,
             ComputedKind::ServerSystemTitle,
             #[cfg(feature = "hls-gmac")]
-            ComputedKind::ClientGloInvocationCounter,
+            ComputedKind::ClientGloInvocationCounter(INVOCATION_COUNTER_OBIS),
         ];
         for kind in kinds {
             match kind {
@@ -8593,7 +8755,7 @@ mod tests {
                 | ComputedKind::ClientSystemTitle
                 | ComputedKind::ServerSystemTitle => {}
                 #[cfg(feature = "hls-gmac")]
-                ComputedKind::ClientGloInvocationCounter => {}
+                ComputedKind::ClientGloInvocationCounter(_) => {}
             }
 
             let len = server
@@ -8653,48 +8815,40 @@ mod tests {
 
 #[cfg(all(test, feature = "optical"))]
 mod transport_tests {
-    use crate::{Error, LogicalDevice, Media, ASSOC_SLOTS, RX_BUF, SERVER_SAP};
-    use cosempdu::data::Codec;
-    use dlms1::ic::InterfaceClass;
-
-    static NO_OBJECTS: &[&dyn InterfaceClass] = &[];
-    static mut NO_MUT: [Option<&'static mut dyn Codec>; 0] = [];
+    use crate::{ConnectionManager, Error, Media, ASSOC_SLOTS, RX_BUF, SERVER_SAP};
 
     #[test]
     fn connect_disconnect_and_slot_reuse() {
-        let mut server: LogicalDevice = LogicalDevice::new(
-            NO_OBJECTS,
-            &[],
-            &[],
-            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
-            SERVER_SAP,
-        );
+        let mut manager = ConnectionManager::<3>::new();
+        let s0 = manager
+            .on_connect::<ASSOC_SLOTS>(SERVER_SAP, Media::Optical)
+            .unwrap();
+        let _s1 = manager
+            .on_connect::<ASSOC_SLOTS>(SERVER_SAP, Media::Optical)
+            .unwrap();
+        let _s2 = manager
+            .on_connect::<ASSOC_SLOTS>(SERVER_SAP, Media::Optical)
+            .unwrap();
 
-        let s0 = server.on_connect::<ASSOC_SLOTS>(Media::Optical).unwrap();
-        let _s1 = server.on_connect::<ASSOC_SLOTS>(Media::Optical).unwrap();
-        let _s2 = server.on_connect::<ASSOC_SLOTS>(Media::Optical).unwrap();
-
-        // The optical pool slot limit (N = 3) is exhausted.
+        // The optical slot limit (N = 3) is exhausted.
         assert!(matches!(
-            server.on_connect::<ASSOC_SLOTS>(Media::Optical),
+            manager.on_connect::<ASSOC_SLOTS>(SERVER_SAP, Media::Optical),
             Err(Error::NoSlot)
         ));
 
         // Releasing a slot returns it to the pool.
-        server.on_disconnect(s0.media());
-        let _s3 = server.on_connect::<ASSOC_SLOTS>(Media::Optical).unwrap();
+        manager.release(&s0);
+        let _s3 = manager
+            .on_connect::<ASSOC_SLOTS>(SERVER_SAP, Media::Optical)
+            .unwrap();
     }
 
     #[test]
     fn data_accumulates_and_overflow() {
-        let mut server: LogicalDevice = LogicalDevice::new(
-            NO_OBJECTS,
-            &[],
-            &[],
-            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
-            SERVER_SAP,
-        );
-        let mut s = server.on_connect::<ASSOC_SLOTS>(Media::Optical).unwrap();
+        let mut manager = ConnectionManager::<3>::new();
+        let mut s = manager
+            .on_connect::<ASSOC_SLOTS>(SERVER_SAP, Media::Optical)
+            .unwrap();
 
         assert!(s.push_rx(&[1, 2, 3]));
         assert_eq!(s.rx(), &[1, 2, 3]);
@@ -8739,6 +8893,50 @@ mod wrapper_tests {
     const CONF: Conformance = Conformance([0x00, 0x7E, 0x1F]);
     static mut NO_MUT: [Option<&'static mut dyn Codec>; 0] = [];
 
+    /// Test helper: a bound TCP session for `server` with the default number of
+    /// association slots. The transport slot lives in a throw-away
+    /// [`crate::ConnectionManager`]; tests that check slot exhaustion use a real
+    /// manager explicitly.
+    #[cfg(feature = "tcp")]
+    fn connect(server: &LogicalDevice) -> Session {
+        let mut manager = crate::ConnectionManager::<3>::new();
+        manager.on_connect(server.server_sap(), Media::Tcp).unwrap()
+    }
+
+    /// Test helper: a bound TCP session with `A` association slots.
+    #[cfg(feature = "tcp")]
+    fn connect_n<const A: usize>(server: &LogicalDevice) -> Session<A> {
+        let mut manager = crate::ConnectionManager::<3>::new();
+        manager.on_connect(server.server_sap(), Media::Tcp).unwrap()
+    }
+
+    /// Deterministic random source for tests (not used in production). The
+    /// atomic keeps concurrent tests safe while giving different bytes.
+    #[cfg(any(feature = "hls-gmac", feature = "ecdsa_p256", feature = "ecdsa_p384"))]
+    static TEST_RNG_STATE: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0x9E37_79B9);
+
+    #[cfg(any(feature = "hls-gmac", feature = "ecdsa_p256", feature = "ecdsa_p384"))]
+    fn test_rng(out: &mut [u8]) -> bool {
+        use std::sync::atomic::Ordering;
+        for byte in out {
+            let mut x = TEST_RNG_STATE.fetch_add(0x9E37_79B9, Ordering::Relaxed);
+            x ^= x >> 16;
+            x = x.wrapping_mul(0x7FEB_352D);
+            x ^= x >> 15;
+            *byte = x as u8;
+        }
+        true
+    }
+
+    /// Pools with the deterministic test RNG installed (for HLS handshakes).
+    #[cfg(any(feature = "hls-gmac", feature = "ecdsa_p256", feature = "ecdsa_p384"))]
+    fn test_pools() -> Pools<3, 3, 3> {
+        let mut pools = Pools::<3, 3, 3>::new();
+        pools.set_rng(test_rng);
+        pools
+    }
+
     /// Serializes tests that share process-wide test state (mock NVM, static
     /// scratch buffers). HLS state itself is per-server now (`Pools::hls`).
     #[cfg(feature = "hls-gmac")]
@@ -8753,9 +8951,13 @@ mod wrapper_tests {
         crate::merge_codecs::<{ crate::DEFAULT_STATIC_ATTR_COUNT }>(&[], crate::ATTRS);
 
     /// Test setup: install the AA context of `sap` (client_SAP) in `state`.
+    ///
+    /// The negotiated conformance is set to the test `CONF` (get/set/action), so
+    /// services pass the `dispatch` conformance gate.
     fn install(session: &mut Session, sap: u8, state: AssociationState) {
         let mut settings = Settings::with_sap(sap);
-        settings.state = state;
+        settings.state.set_assoc(state);
+        settings.conformance = CONF;
         crate::association_insert(&mut session.associations, settings);
     }
 
@@ -8766,7 +8968,7 @@ mod wrapper_tests {
 
     /// Test helper: state of the AA with `sap` (`None` = not established).
     fn state_of(session: &Session, sap: u8) -> Option<AssociationState> {
-        crate::association(&session.associations, sap).map(|settings| settings.state)
+        crate::association(&session.associations, sap).map(|settings| settings.state.assoc())
     }
 
     /// B2: a session starts unbound; `attach` validates the destination wPort,
@@ -8775,16 +8977,16 @@ mod wrapper_tests {
     #[cfg(feature = "tcp")]
     #[test]
     fn attach_routes_by_server_sap() {
-        static mut NO_MUT2: [Option<&'static mut dyn Codec>; 0] = [];
-
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
         let mut pools = Pools::<3, 3, 3>::new();
+        let mut manager = crate::ConnectionManager::<3>::new();
         let mut session = Session::<1>::new(Media::Tcp, TransportRef::Unbound);
 
         assert!(!session.is_bound());
@@ -8792,13 +8994,15 @@ mod wrapper_tests {
 
         // A WPDU for another wPort is not ours; the session stays unbound.
         assert_eq!(
-            server.attach(&mut session, SERVER_SAP + 1, 0x10),
+            manager.attach(&mut session, SERVER_SAP, SERVER_SAP + 1, 0x10),
             Err(Error::ForeignAddress)
         );
         assert!(!session.is_bound());
 
         // Our wPort: the transport ref (source wPort) and the server id are set.
-        server.attach(&mut session, SERVER_SAP, 0x10).unwrap();
+        manager
+            .attach(&mut session, SERVER_SAP, SERVER_SAP, 0x10)
+            .unwrap();
         assert!(session.is_bound());
         assert_eq!(session.server_sap(), SERVER_SAP);
         assert_eq!(session.transport_ref.own_address(), SERVER_SAP);
@@ -8808,21 +9012,17 @@ mod wrapper_tests {
         );
 
         // Re-attaching to the same server is a no-op.
-        server.attach(&mut session, SERVER_SAP, 0x10).unwrap();
+        manager
+            .attach(&mut session, SERVER_SAP, SERVER_SAP, 0x10)
+            .unwrap();
 
         // Another server cannot take the session over.
-        let mut other: LogicalDevice = LogicalDevice::new(
-            DEFAULT_OBJECTS,
-            &DEFAULT_ATTRS,
-            &DEFAULT_CODECS,
-            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT2) },
-            SERVER_SAP + 1,
-        );
         assert_eq!(
-            other.attach(&mut session, SERVER_SAP + 1, 0x10),
+            manager.attach(&mut session, SERVER_SAP + 1, SERVER_SAP + 1, 0x10),
             Err(Error::AlreadyBound)
         );
 
+        manager.release(&session);
         server.on_disconnect_session(&session, &mut pools);
     }
 
@@ -8841,6 +9041,7 @@ mod wrapper_tests {
         let s1: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT_A) },
             SERVER_SAP,
@@ -8848,13 +9049,17 @@ mod wrapper_tests {
         let s2: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT_B) },
             SERVER_SAP + 1,
         );
         let mut servers = [s1, s2];
         let mut pools = Pools::<3, 3, 3>::new();
-        let mut dispatcher = Dispatcher::<3, 3, 3, 3>::new(&mut pools, &mut servers).unwrap();
+        let mut connection_manager = crate::ConnectionManager::<3>::new();
+        let mut dispatcher =
+            Dispatcher::<3, 3, 3, 3>::new(&mut pools, &mut connection_manager, &mut servers)
+                .unwrap();
         assert_eq!(
             dispatcher.device(SERVER_SAP + 1).unwrap().server_sap(),
             SERVER_SAP + 1
@@ -8892,7 +9097,7 @@ mod wrapper_tests {
         assert_eq!(session.server_sap(), SERVER_SAP + 1);
         assert_eq!(
             crate::association(&session.associations, client_sap::PUBLIC)
-                .map(|settings| settings.state),
+                .map(|settings| settings.state.assoc()),
             Some(AssociationState::Associated)
         );
         let txb = session.tx();
@@ -8929,6 +9134,7 @@ mod wrapper_tests {
             LogicalDevice::new(
                 DEFAULT_OBJECTS,
                 &DEFAULT_ATTRS,
+                &[],
                 &DEFAULT_CODECS,
                 unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT_A) },
                 SERVER_SAP,
@@ -8936,14 +9142,16 @@ mod wrapper_tests {
             LogicalDevice::new(
                 DEFAULT_OBJECTS,
                 &DEFAULT_ATTRS,
+                &[],
                 &DEFAULT_CODECS,
                 unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT_B) },
                 SERVER_SAP,
             ),
         ];
         let mut pools = Pools::<3, 3, 3>::new();
+        let mut connection_manager = crate::ConnectionManager::<3>::new();
         assert!(matches!(
-            Dispatcher::<3, 3, 3, 3>::new(&mut pools, &mut servers),
+            Dispatcher::<3, 3, 3, 3>::new(&mut pools, &mut connection_manager, &mut servers),
             Err(Error::DuplicateServerSap)
         ));
     }
@@ -8958,12 +9166,14 @@ mod wrapper_tests {
         let mut servers = [LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         )];
         let mut pools = Pools::<3, 0, 0>::new();
-        let _ = Dispatcher::<3, 3, 0, 0>::new(&mut pools, &mut servers);
+        let mut connection_manager = crate::ConnectionManager::<3>::new();
+        let _ = Dispatcher::<3, 3, 0, 0>::new(&mut pools, &mut connection_manager, &mut servers);
     }
 
     /// An unbound session never took a transport slot: `on_disconnect_session`
@@ -8975,33 +9185,37 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
         let mut pools = Pools::<3, 3, 3>::new();
+        let mut manager = crate::ConnectionManager::<3>::new();
 
-        let a: Session = server.on_connect(Media::Tcp).unwrap();
-        let _b: Session = server.on_connect(Media::Tcp).unwrap();
-        let _c: Session = server.on_connect(Media::Tcp).unwrap();
+        let a: Session = manager.on_connect(SERVER_SAP, Media::Tcp).unwrap();
+        let _b: Session = manager.on_connect(SERVER_SAP, Media::Tcp).unwrap();
+        let _c: Session = manager.on_connect(SERVER_SAP, Media::Tcp).unwrap();
         assert!(matches!(
-            server.on_connect::<1>(Media::Tcp),
+            manager.on_connect::<1>(SERVER_SAP, Media::Tcp),
             Err(Error::NoSlot)
         ));
 
         // N unbound disconnects do not free the real slots.
         for _ in 0..4 {
             let unbound = Session::<1>::new(Media::Tcp, TransportRef::Unbound);
+            manager.release(&unbound);
             server.on_disconnect_session(&unbound, &mut pools);
         }
         assert!(matches!(
-            server.on_connect::<1>(Media::Tcp),
+            manager.on_connect::<1>(SERVER_SAP, Media::Tcp),
             Err(Error::NoSlot)
         ));
 
         // A bound session does free its slot.
+        manager.release(&a);
         server.on_disconnect_session(&a, &mut pools);
-        assert!(server.on_connect::<1>(Media::Tcp).is_ok());
+        assert!(manager.on_connect::<1>(SERVER_SAP, Media::Tcp).is_ok());
     }
 
     #[test]
@@ -9033,11 +9247,12 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
         // State after AARQ: src=server(1) → dst=client(16).
         session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, 16));
         install(
@@ -9097,11 +9312,12 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
         session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, 16));
         install(
             &mut session,
@@ -9184,11 +9400,12 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
 
         // AARQ APDU.
         let req = InitiateRequest::new(CONF, 1200);
@@ -9249,11 +9466,12 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
 
         // `60 05` promises 5 content bytes, only 3 follow → BER length mismatch.
         let malformed = [0x60, 0x05, 0xA1, 0x09, 0x06];
@@ -9291,11 +9509,12 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
 
         let aarq = AARQapdu::new(ApplicationContextName::LogicalNameNoCiphering);
         let mut apdu = [0u8; 128];
@@ -9376,7 +9595,7 @@ mod wrapper_tests {
             auth_bit: bool,
             source_sap: u16,
         ) -> (AssociationState, AcseServiceUser, bool) {
-            let mut session = server.on_connect(Media::Tcp).unwrap();
+            let mut session = connect(&server);
             put_aarq(&mut session, mechanism, auth_bit);
             {
                 let (associations, _, rx, tx) = session.parts();
@@ -9412,13 +9631,14 @@ mod wrapper_tests {
                 other => panic!("expected AARE, got {other:?}"),
             };
             drop(session);
-            server.on_disconnect(Media::Tcp);
+
             (state, diagnostic, has_initiate)
         }
 
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -9485,6 +9705,91 @@ mod wrapper_tests {
         }
     }
 
+    /// An Association LN whose `authentication_mechanism_name` (attr 6) exists but
+    /// cannot be resolved (a `Computed` descriptor instead of a codec) violates the
+    /// catalog invariant. The mechanism gate must fail closed in release builds too:
+    /// a permanent rejection instead of accepting the AA without validation
+    /// (`debug_assert` in `with_capacity` only covers debug builds).
+    #[cfg(feature = "tcp")]
+    #[test]
+    fn process_request_rejects_aarq_with_unresolvable_authentication_mechanism() {
+        use crate::{AttrKind, AttrSpec, ASSOC_LN_PUBLIC, ASSOC_LN_PUBLIC_OBIS};
+        use cosempdu::acse::{
+            AARQapdu, AcseServiceUser, ApplicationContextName, AssociateSourceDiagnostic,
+            AssociationResult,
+        };
+        use cosempdu::apdu::{ImplicitTagged, InitiateRequest, InitiateResponse};
+        use dlms1::ic::association_ln::ATTR_AUTHENTICATION_MECHANISM_NAME;
+        use dlms1::ic::AttributeKey;
+        use dlms1::obis::ObisCode;
+
+        // The public association only; attr 6 is present (so the catalog guard in
+        // `with_capacity` passes) but `Computed`, i.e. it yields no mechanism id.
+        static OBJ_PAIRS: [(&dyn InterfaceClass, ObisCode); 1] = crate::objects![ASSOC_LN_PUBLIC];
+        static OBJECTS: &[&dyn InterfaceClass] = &crate::merge_objects::<1>(&[], &OBJ_PAIRS);
+        static ATTRS: [AttrSpec; 1] = [AttrSpec {
+            key: AttributeKey::new(ASSOC_LN_PUBLIC_OBIS, ATTR_AUTHENTICATION_MECHANISM_NAME),
+            access: crate::RO,
+            kind: AttrKind::Computed,
+        }];
+        static ROM_ATTRS: [AttrDesc; 1] = crate::merge_attrs::<1>(&[], &OBJ_PAIRS, &[], &ATTRS);
+
+        let mut server: LogicalDevice = LogicalDevice::new(
+            OBJECTS,
+            &ROM_ATTRS,
+            &[],
+            &[],
+            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
+            SERVER_SAP,
+        );
+        let mut session = connect(&server);
+
+        let req = InitiateRequest::new(CONF, 1200);
+        let mut ui = [0u8; 64];
+        let n = req.put(&mut ByteBuffer::new(&mut ui)).unwrap();
+        let mut aarq = AARQapdu::new(ApplicationContextName::LogicalNameNoCiphering);
+        aarq.user_information = Some(&ui[..n]);
+        let mut apdu = [0u8; 256];
+        let m = aarq.put(&mut ByteBuffer::new(&mut apdu)).unwrap();
+        session.rx_mut()[..m].copy_from_slice(&apdu[..m]);
+        session.set_rx_len(m);
+
+        let send = {
+            let (associations, _, rx, tx) = session.parts();
+            server
+                .process_request(
+                    associations,
+                    rx,
+                    tx,
+                    Wrapper::new(client_sap::PUBLIC as u16, 1),
+                    &mut Pools::<3, 3, 3>::new(),
+                )
+                .unwrap()
+        };
+        assert!(send, "a rejected AA is answered with an AARE");
+        assert!(state_of(&session, client_sap::PUBLIC).is_none());
+
+        let tx = session.tx();
+        let (_, apdu_len) = Wrapper::get(&mut Reader::new(&tx[..8])).unwrap();
+        let apdu = &tx[8..8 + apdu_len as usize];
+        match ACSEApdu::get(&mut Reader::new(apdu)).unwrap() {
+            ACSEApdu::Aare(a) => {
+                assert_eq!(a.result, AssociationResult::RejectedPermanent);
+                assert_eq!(
+                    a.result_source_diagnostic,
+                    AssociateSourceDiagnostic::ServiceUser(AcseServiceUser::NoReasonGiven)
+                );
+                assert!(
+                    a.user_information
+                        .and_then(|ui| InitiateResponse::get(&mut Reader::new(ui)).ok())
+                        .is_some(),
+                    "a rejected AA must carry the server's xDLMS context"
+                );
+            }
+            other => panic!("expected AARE, got {other:?}"),
+        }
+    }
+
     /// AARQ with version-too-low → AARE(RejectedPermanent) + ConfirmedServiceError(initiate: dlms-version-too-low).
     #[cfg(feature = "tcp")]
     #[test]
@@ -9502,11 +9807,12 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
 
         // AARQ APDU with proposed_dlms_version_number = 5 (< 6).
         let req = InitiateRequest {
@@ -9610,11 +9916,12 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
 
         // AARQ with application-context = LogicalNameCiphering and NO calling-AP-title.
         let req = InitiateRequest::new(CONF, 1200);
@@ -9678,6 +9985,7 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -9716,7 +10024,7 @@ mod wrapper_tests {
             }
             let mut settings = Settings::configurator();
             settings.assoc_idx = assoc_idx;
-            settings.authenticated = true;
+            settings.state.set_authenticated(true);
             settings.app_context = ApplicationContextName::LogicalNameNoCiphering;
 
             let mut aarq = AARQapdu::new(ApplicationContextName::LogicalNameNoCiphering);
@@ -9727,8 +10035,15 @@ mod wrapper_tests {
 
             let mut tx = ArrayBuffer::<TX_BUF>::new();
             tx.write(&[0u8; WPDU_HEADER_LEN]).unwrap();
-            let n = server.start_hls_handshake(&mut settings, &aarq, &mut tx, true, hls);
-            let state = settings.state;
+            let n = server.start_hls_handshake(
+                &mut settings,
+                &aarq,
+                &mut tx,
+                true,
+                hls,
+                Some(test_rng),
+            );
+            let state = settings.state.assoc();
             let raw = tx.extract()[WPDU_HEADER_LEN..].to_vec();
             (n, state, raw)
         }
@@ -9754,11 +10069,13 @@ mod wrapper_tests {
                     a.result_source_diagnostic,
                     AssociateSourceDiagnostic::ServiceUser(AcseServiceUser::AuthenticationRequired)
                 );
-                let stoc = [0x43u8; 16];
-                assert_eq!(
-                    a.responding_authentication_value,
-                    Some(AuthenticationValue::CharString(&stoc[..]))
-                );
+                match a.responding_authentication_value {
+                    Some(AuthenticationValue::CharString(v)) => {
+                        assert_eq!(v.len(), 16, "StoC length");
+                        assert_ne!(v, &ctos[..], "StoC must differ from CtoS");
+                    }
+                    other => panic!("expected StoC, got {other:?}"),
+                }
             }
             other => panic!("expected AARE, got {other:?}"),
         }
@@ -9806,11 +10123,12 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session: Session = server.on_connect(Media::Tcp).unwrap();
+        let mut session: Session = connect(&server);
         session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, 16));
 
         // Tag [2] context-specific primitive — not GetRequest/SetRequest/ACSE.
@@ -9838,6 +10156,85 @@ mod wrapper_tests {
         assert_eq!(exc.service_error, ServiceError_::OperationNotPossible);
     }
 
+    /// A service absent from the negotiated conformance block is answered with the
+    /// Table 89 exception-response ("Request not supported with negotiated
+    /// conformance") — Green Book 9.4.6.1. Here: GET while `get` is not negotiated.
+    #[cfg(feature = "tcp")]
+    #[test]
+    fn process_request_rejects_get_outside_negotiated_conformance() {
+        use crate::AssociationState;
+        use cosempdu::apdu::{
+            CosemAttributeDescriptor, ExceptionResponse, GetRequest, ImplicitTagged,
+            InvokeIdAndPriority, ServiceError_, StateError,
+        };
+        use dlms1::ic::association_ln::ATTR_LOGICAL_NAME;
+        use dlms1::ic::ClassId;
+
+        let mut server: LogicalDevice = LogicalDevice::new(
+            DEFAULT_OBJECTS,
+            &DEFAULT_ATTRS,
+            &[],
+            &DEFAULT_CODECS,
+            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
+            SERVER_SAP,
+        );
+        let mut session = connect(&server);
+        session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, 16));
+        install(
+            &mut session,
+            client_sap::PUBLIC,
+            AssociationState::Associated,
+        );
+        // No service negotiated (`install` sets CONF; override with an empty set).
+        crate::association_mut(&mut session.associations, client_sap::PUBLIC)
+            .unwrap()
+            .conformance = Conformance([0; 3]);
+
+        let descriptor = CosemAttributeDescriptor {
+            class_id: ClassId::AssociationLn.as_u16(),
+            instance_id: crate::ASSOC_LN_BASE_OBIS.bytes,
+            attribute_id: ATTR_LOGICAL_NAME,
+        };
+        let mut backing = [0u8; 32];
+        let n = {
+            let mut b = ByteBuffer::new(&mut backing);
+            GetRequest::put_normal(
+                InvokeIdAndPriority::from_bits(1, true, false),
+                descriptor,
+                None,
+                &mut b,
+            )
+            .unwrap()
+        };
+        session.rx_mut()[..n].copy_from_slice(&backing[..n]);
+        session.set_rx_len(n);
+
+        let send = {
+            let (associations, _, rx, tx) = session.parts();
+            server
+                .process_request(
+                    associations,
+                    rx,
+                    tx,
+                    Wrapper::new(16, 1),
+                    &mut Pools::<3, 3, 3>::new(),
+                )
+                .unwrap()
+        };
+        assert!(send, "the exception-response is a real response");
+        assert_eq!(
+            state_of(&session, client_sap::PUBLIC),
+            Some(AssociationState::Associated),
+            "the association survives a service outside the conformance"
+        );
+        let tx = session.tx();
+        let (_, apdu_len) = Wrapper::get(&mut Reader::new(&tx[..8])).unwrap();
+        let apdu = &tx[8..8 + apdu_len as usize];
+        let exc = ExceptionResponse::get(&mut Reader::new(apdu)).unwrap();
+        assert_eq!(exc.state_error, StateError::ServiceNotAllowed);
+        assert_eq!(exc.service_error, ServiceError_::ServiceNotSupported);
+    }
+
     /// A malformed xDLMS request is answered with an exception-response (Table 89)
     /// and the association survives: the next valid request is served normally.
     #[cfg(feature = "tcp")]
@@ -9854,11 +10251,12 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
         session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, 16));
         install(
             &mut session,
@@ -9957,11 +10355,12 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
         session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, 16));
         install(
             &mut session,
@@ -10016,11 +10415,12 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
         // Associated as the public client: src=server(1) → dst=client(0x10).
         session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, 0x10));
         install(
@@ -10081,11 +10481,12 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
         session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, 0x10));
         install(
             &mut session,
@@ -10166,16 +10567,17 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session: Session<1> = server.on_connect::<1>(Media::Tcp).unwrap();
+        let mut session: Session<1> = connect_n::<1>(&server);
         session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, client_sap::PUBLIC as u16));
 
         // The one and only slot is taken by the public AA.
         let mut public = Settings::with_sap(client_sap::PUBLIC);
-        public.state = AssociationState::Associated;
+        public.state.set_assoc(AssociationState::Associated);
         assert!(crate::association_insert(&mut session.associations, public));
 
         // GET `logical_name` (attr 1) of the LDN — served for the single AA.
@@ -10230,16 +10632,17 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session: Session<1> = server.on_connect::<1>(Media::Tcp).unwrap();
+        let mut session: Session<1> = connect_n::<1>(&server);
         session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, client_sap::READER as u16));
 
         // The only slot is taken by the public AA.
         let mut public = Settings::with_sap(client_sap::PUBLIC);
-        public.state = AssociationState::Associated;
+        public.state.set_assoc(AssociationState::Associated);
         assert!(crate::association_insert(&mut session.associations, public));
 
         // A valid reader AARQ: there is no room for another AA.
@@ -10284,7 +10687,7 @@ mod wrapper_tests {
         assert!(crate::association(&session.associations, client_sap::READER).is_none());
         assert_eq!(
             crate::association(&session.associations, client_sap::PUBLIC)
-                .map(|settings| settings.state),
+                .map(|settings| settings.state.assoc()),
             Some(AssociationState::Associated)
         );
     }
@@ -10302,11 +10705,12 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
 
         // A valid AARQ (public association) addressed to wPort 1 in the second half.
         let req = InitiateRequest::new(CONF, 1200);
@@ -10417,6 +10821,7 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(LLS_MUT) },
             SERVER_SAP,
@@ -10424,7 +10829,7 @@ mod wrapper_tests {
 
         // 1) Correct password → accepted, state = Associated.
         //    LLS belongs to the reader association (SAP 0x20).
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
         put_aarq(&mut session, Some(b"ABCDEFGH"));
         {
             let (associations, _, rx, tx) = session.parts();
@@ -10454,7 +10859,7 @@ mod wrapper_tests {
         session.clear_rx();
 
         // 2) Wrong password → rejected-permanent + authentication-failure, state = Idle.
-        let mut session2 = server.on_connect(Media::Tcp).unwrap();
+        let mut session2 = connect(&server);
         put_aarq(&mut session2, Some(b"WRONG"));
         {
             let (associations, _, rx, tx) = session2.parts();
@@ -10499,6 +10904,7 @@ mod wrapper_tests {
         let server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -10536,11 +10942,12 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session: Session = server.on_connect(Media::Tcp).unwrap();
+        let mut session: Session = connect(&server);
         session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, 16));
         // state = Idle — no association established.
 
@@ -10605,10 +11012,11 @@ mod wrapper_tests {
             OBJECTS,
             &ROM_ATTRS,
             &[],
+            &[],
             unsafe { &mut *core::ptr::addr_of_mut!(MUT) },
             SERVER_SAP,
         );
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
         session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, 16));
         install(
             &mut session,
@@ -10665,7 +11073,8 @@ mod wrapper_tests {
 
     /// A SET of an attribute that is being read with `get-response-with-datablock`
     /// is rejected as `temporary-failure`; the value and the transfer state are kept
-    /// (the transfer would otherwise see a value change between blocks).
+    /// (the transfer would otherwise see a value change between blocks). The guard
+    /// is device-wide: a SET from another association is rejected too.
     #[cfg(feature = "tcp")]
     #[test]
     fn process_request_set_blocked_during_block_transfer() {
@@ -10701,10 +11110,11 @@ mod wrapper_tests {
             OBJECTS,
             &ROM_ATTRS,
             &[],
+            &[],
             unsafe { &mut *core::ptr::addr_of_mut!(MUT) },
             SERVER_SAP,
         );
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
         session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, 16));
         install(
             &mut session,
@@ -10769,6 +11179,46 @@ mod wrapper_tests {
             }) => {}
             other => panic!("expected temporary-failure, got {other:?}"),
         }
+
+        // Device-wide guard: the transfer belongs to another AA (reader); the
+        // configurator's own `block_slot` is free, yet the SET of the same
+        // attribute must still be rejected.
+        assoc(&mut session, client_sap::CONFIGURATOR).block_slot = crate::NO_SLOT;
+        install(
+            &mut session,
+            client_sap::READER,
+            AssociationState::Associated,
+        );
+        assoc(&mut session, client_sap::READER).block_slot = slot;
+        session.rx_mut()[..apdu_n].copy_from_slice(&backing[..apdu_n]);
+        session.set_rx_len(apdu_n);
+        {
+            let (associations, _, rx, tx) = session.parts();
+            server
+                .process_request(
+                    associations,
+                    rx,
+                    tx,
+                    Wrapper::new(client_sap::CONFIGURATOR as u16, 1),
+                    &mut pools,
+                )
+                .unwrap();
+        }
+        assert_eq!(unsafe { REGISTER.0 }, 1, "the SET must not be applied");
+        assert_eq!(
+            pools.blocks.slots[slot as usize].map(|b| b.block_number),
+            Some(0),
+            "the transfer state must be preserved"
+        );
+        let tx = session.tx();
+        let (_, apdu_len) = Wrapper::get(&mut Reader::new(&tx[..8])).unwrap();
+        match SetResponse::get(&mut Reader::new(&tx[8..8 + apdu_len as usize])).unwrap() {
+            SetResponse::Normal(SetResponseNormal {
+                result: DataAccessResult::TemporaryFailure,
+                ..
+            }) => {}
+            other => panic!("expected temporary-failure, got {other:?}"),
+        }
     }
 
     /// Set-Request on a read-only attribute → SetResponse::Normal with ReadWriteDenied (does not abort).
@@ -10804,11 +11254,12 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             OBJECTS,
             &ROM_ATTRS,
+            &[],
             &ROM_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
         session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, 16));
         install(
             &mut session,
@@ -10897,11 +11348,11 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &METHODS,
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(SECRETS) },
             SERVER_SAP,
-        )
-        .with_methods(&METHODS);
+        );
         let reader_idx = server
             .find_object(
                 ClassId::AssociationLn.as_u16(),
@@ -11005,7 +11456,7 @@ mod wrapper_tests {
         }
 
         // 1) The authenticated reader changes its own secret.
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
         session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, 0x20));
         install(
             &mut session,
@@ -11013,7 +11464,9 @@ mod wrapper_tests {
             AssociationState::Associated,
         );
         assoc(&mut session, client_sap::READER).assoc_idx = reader_idx;
-        assoc(&mut session, client_sap::READER).authenticated = true;
+        assoc(&mut session, client_sap::READER)
+            .state
+            .set_authenticated(true);
         assert_eq!(
             exchange(
                 &mut server,
@@ -11051,7 +11504,9 @@ mod wrapper_tests {
         ));
 
         // 2) An unauthenticated reader cannot change the secret.
-        assoc(&mut session, client_sap::READER).authenticated = false;
+        assoc(&mut session, client_sap::READER)
+            .state
+            .set_authenticated(false);
         assert_eq!(
             exchange(
                 &mut server,
@@ -11070,7 +11525,9 @@ mod wrapper_tests {
             AssociationState::Associated,
         );
         assoc(&mut session, client_sap::CONFIGURATOR).assoc_idx = configurator_idx;
-        assoc(&mut session, client_sap::CONFIGURATOR).authenticated = true;
+        assoc(&mut session, client_sap::CONFIGURATOR)
+            .state
+            .set_authenticated(true);
         assert_eq!(
             exchange(
                 &mut server,
@@ -11083,7 +11540,9 @@ mod wrapper_tests {
         );
 
         // 4) `structure { octet-string }` parameters are accepted too.
-        assoc(&mut session, client_sap::READER).authenticated = true;
+        assoc(&mut session, client_sap::READER)
+            .state
+            .set_authenticated(true);
         assert_eq!(
             exchange(
                 &mut server,
@@ -11193,11 +11652,12 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
         let mut pools = Pools::<3, 3, 3>::new();
 
         // Empty APDU addressed to a foreign wPort: dropped before `process_request`
@@ -11220,6 +11680,172 @@ mod wrapper_tests {
         };
         assert!(run(server.handle_request(&mut session, &mut channel, &mut pools)).is_ok());
         assert_eq!(channel.writes, 1, "a malformed APDU is answered");
+    }
+
+    /// Security setup `security_activate`: protection can only be strengthened;
+    /// reserved bits are rejected; the new policy applies on success.
+    #[cfg(feature = "hls-gmac")]
+    #[test]
+    fn process_request_handles_security_activate() {
+        use crate::GetValue;
+        use cosempdu::apdu::{ActionResult, CosemAttributeDescriptor, CosemMethodDescriptor};
+        use dlms1::ic::security_setup::{
+            security_policy as bits, ATTR_SECURITY_POLICY, METHOD_SECURITY_ACTIVATE,
+        };
+        use dlms1::ic::ClassId;
+        use dlms1::Enum;
+
+        static METHODS: [crate::MethodDesc; crate::METHOD_COUNT] =
+            crate::merge_methods::<{ crate::METHOD_COUNT }>(
+                &[],
+                crate::OBJECTS,
+                &[],
+                crate::METHODS,
+            );
+        static mut POLICY: Enum = Enum(0);
+        static mut MUT: [Option<&'static mut dyn Codec>; 2] = [None, None];
+        unsafe {
+            MUT[1] = Some(&mut *core::ptr::addr_of_mut!(POLICY));
+        }
+
+        let mut server: LogicalDevice = LogicalDevice::new(
+            DEFAULT_OBJECTS,
+            &DEFAULT_ATTRS,
+            &METHODS,
+            &DEFAULT_CODECS,
+            unsafe { &mut *core::ptr::addr_of_mut!(MUT) },
+            SERVER_SAP,
+        );
+        let mut pools = Pools::<3, 3, 3>::new();
+
+        let assoc_idx = server
+            .find_object(
+                ClassId::AssociationLn.as_u16(),
+                &crate::ASSOC_LN_CONFIGURATOR_OBIS,
+            )
+            .unwrap()
+            .0 as u8;
+        let mut settings = Settings::configurator();
+        settings.assoc_idx = assoc_idx;
+        settings.state.set_authenticated(true);
+
+        let method = CosemMethodDescriptor {
+            class_id: ClassId::SecuritySetup.as_u16(),
+            instance_id: crate::SECURITY_SETUP_OBIS.bytes,
+            method_id: METHOD_SECURITY_ACTIVATE,
+        };
+        let policy_attr = CosemAttributeDescriptor {
+            class_id: ClassId::SecuritySetup.as_u16(),
+            instance_id: crate::SECURITY_SETUP_OBIS.bytes,
+            attribute_id: ATTR_SECURITY_POLICY,
+        };
+        let policy = |server: &LogicalDevice| -> u8 {
+            match server.lookup_value(policy_attr, &Settings::configurator()) {
+                Ok(GetValue::Codec(codec)) => codec.enum_value().unwrap(),
+                _ => panic!("security_policy unavailable"),
+            }
+        };
+
+        // 0 -> authenticated request (bit 2).
+        let bytes = [0x16u8, bits::AUTHENTICATED_REQUEST];
+        assert_eq!(
+            server.handle_action(&mut settings, method, Some(Reader::new(&bytes)), &mut pools),
+            Ok(None)
+        );
+        assert_eq!(policy(&server), bits::AUTHENTICATED_REQUEST);
+
+        // Add encryption (bit 3): still strengthening -> success.
+        let bytes = [
+            0x16u8,
+            bits::AUTHENTICATED_REQUEST | bits::ENCRYPTED_REQUEST,
+        ];
+        assert_eq!(
+            server.handle_action(&mut settings, method, Some(Reader::new(&bytes)), &mut pools),
+            Ok(None)
+        );
+        assert_eq!(
+            policy(&server),
+            bits::AUTHENTICATED_REQUEST | bits::ENCRYPTED_REQUEST
+        );
+
+        // Dropping a protection is not allowed -> read-write-denied.
+        let bytes = [0x16u8, bits::AUTHENTICATED_REQUEST];
+        assert_eq!(
+            server.handle_action(&mut settings, method, Some(Reader::new(&bytes)), &mut pools),
+            Err(ActionResult::ReadWriteDenied)
+        );
+        assert_eq!(
+            policy(&server),
+            bits::AUTHENTICATED_REQUEST | bits::ENCRYPTED_REQUEST
+        );
+
+        // Reserved bit 0 must be 0 -> type-unmatched.
+        let bytes = [0x16u8, 0x01];
+        assert_eq!(
+            server.handle_action(&mut settings, method, Some(Reader::new(&bytes)), &mut pools),
+            Err(ActionResult::TypeUnmatched)
+        );
+
+        // Wrong value tag -> type-unmatched.
+        let bytes = [0x11u8, 0x04];
+        assert_eq!(
+            server.handle_action(&mut settings, method, Some(Reader::new(&bytes)), &mut pools),
+            Err(ActionResult::TypeUnmatched)
+        );
+
+        // Policy now requires authenticated+encrypted requests: an InitiateRequest
+        // with authentication only is rejected, authentication+encryption is fine.
+        assert!(server
+            .check_initiate_protection(&settings, Some(0x10), false)
+            .is_some());
+        assert!(server
+            .check_initiate_protection(&settings, Some(0x30), false)
+            .is_none());
+
+        // Add the digital-signature requirement: signing is not implemented, so
+        // the InitiateRequest fails closed regardless of A/E.
+        let bytes = [
+            0x16u8,
+            bits::AUTHENTICATED_REQUEST | bits::ENCRYPTED_REQUEST | bits::DIGITALLY_SIGNED_REQUEST,
+        ];
+        assert_eq!(
+            server.handle_action(&mut settings, method, Some(Reader::new(&bytes)), &mut pools),
+            Ok(None)
+        );
+        assert!(server
+            .check_initiate_protection(&settings, Some(0x30), false)
+            .is_some());
+
+        // A plain xDLMS APDU is rejected when the policy requires protection.
+        settings
+            .state
+            .set_assoc(crate::AssociationState::Associated);
+        let mut apdu = [0xC0u8];
+        let mut tx = cosempdu::buffer::ArrayBuffer::<{ crate::TX_BUF }>::new();
+        let n = server
+            .dispatch(
+                &mut settings,
+                &mut apdu,
+                &mut tx,
+                0x30,
+                false,
+                0,
+                &mut pools,
+            )
+            .unwrap()
+            .unwrap();
+        let exc = cosempdu::apdu::ExceptionResponse::get(&mut cosempdu::buffer::Reader::new(
+            &tx.as_bytes()[..n],
+        ))
+        .unwrap();
+        assert_eq!(
+            exc.state_error,
+            cosempdu::apdu::StateError::ServiceNotAllowed
+        );
+        assert_eq!(
+            exc.service_error,
+            cosempdu::apdu::ServiceError_::DecipheringError
+        );
     }
 
     /// Security setup `key_transfer`: unwrap global keys with the master key
@@ -11266,11 +11892,11 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &METHODS,
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
-        )
-        .with_methods(&METHODS);
+        );
         let mut pools = Pools::<3, 3, 3>::new();
         server.set_security_keys(SecurityKeys {
             kek: KEK,
@@ -11291,7 +11917,7 @@ mod wrapper_tests {
 
         let mut settings = Settings::configurator();
         settings.assoc_idx = assoc_idx;
-        settings.authenticated = true;
+        settings.state.set_authenticated(true);
 
         let descriptor = CosemMethodDescriptor {
             class_id: ClassId::SecuritySetup.as_u16(),
@@ -11376,7 +12002,7 @@ mod wrapper_tests {
             .0 as u8;
         let mut reader = Settings::reader();
         reader.assoc_idx = reader_idx;
-        reader.authenticated = true;
+        reader.state.set_authenticated(true);
         let bytes = data(0, &WRAPPED);
         assert_eq!(
             server.key_transfer(&reader, setup_idx, Some(Reader::new(&bytes))),
@@ -11389,6 +12015,197 @@ mod wrapper_tests {
             server.key_transfer(&settings, setup_idx, Some(Reader::new(&not_array))),
             Err(ActionResult::TypeUnmatched)
         );
+    }
+
+    /// HLS needs a cryptographic random source: without one the server fails
+    /// closed instead of issuing a predictable `StoC` (Green Book 9.2.3.5).
+    #[cfg(feature = "hls-gmac")]
+    #[test]
+    fn process_request_rejects_hls_without_rng() {
+        use cosempdu::acse::{
+            AARQapdu, ACSEApdu, AcseServiceProvider, ApplicationContextName,
+            AssociateSourceDiagnostic, AssociationResult, AuthenticationValue, MechanismName,
+        };
+        use cosempdu::apdu::InitiateRequest;
+
+        const CLIENT_TITLE: [u8; 8] = [0x4d, 0x4d, 0x4d, 0x00, 0x00, 0x00, 0x00, 0x01];
+        const CTOS: &[u8] = b"K56iVagY";
+
+        let mut server: LogicalDevice = LogicalDevice::new(
+            DEFAULT_OBJECTS,
+            &DEFAULT_ATTRS,
+            &[],
+            &DEFAULT_CODECS,
+            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
+            SERVER_SAP,
+        );
+        let mut pools = Pools::<3, 3, 3>::new(); // no `set_rng` on purpose
+        let mut session = connect(&server);
+
+        let req = InitiateRequest::new(CONF, 1200);
+        let mut ui = [0u8; 64];
+        let n = req.put(&mut ByteBuffer::new(&mut ui)).unwrap();
+        let mut aarq = AARQapdu::new(ApplicationContextName::LogicalNameNoCiphering);
+        aarq.sender_acse_requirements = true;
+        aarq.mechanism_name = Some(MechanismName::HighLevelSecurityGmac);
+        aarq.calling_ap_title = Some(&CLIENT_TITLE);
+        aarq.calling_authentication_value = Some(AuthenticationValue::CharString(CTOS));
+        aarq.user_information = Some(&ui[..n]);
+        let mut apdu = [0u8; 256];
+        let m = aarq.put(&mut ByteBuffer::new(&mut apdu)).unwrap();
+        session.rx_mut()[..m].copy_from_slice(&apdu[..m]);
+        session.set_rx_len(m);
+
+        {
+            let (associations, _, rx, tx) = session.parts();
+            server
+                .process_request(
+                    associations,
+                    rx,
+                    tx,
+                    Wrapper::new(client_sap::CONFIGURATOR as u16, 1),
+                    &mut pools,
+                )
+                .unwrap();
+        }
+        assert!(state_of(&session, client_sap::CONFIGURATOR).is_none());
+
+        let tx = session.tx();
+        let (_, apdu_len) = Wrapper::get(&mut Reader::new(&tx[..8])).unwrap();
+        let apdu = &tx[8..8 + apdu_len as usize];
+        match ACSEApdu::get(&mut Reader::new(apdu)).unwrap() {
+            ACSEApdu::Aare(a) => {
+                assert_eq!(a.result, AssociationResult::RejectedTransient);
+                assert_eq!(
+                    a.result_source_diagnostic,
+                    AssociateSourceDiagnostic::ServiceProvider(AcseServiceProvider::NoReasonGiven)
+                );
+            }
+            other => panic!("expected AARE, got {other:?}"),
+        }
+    }
+
+    /// Interop regression (GXDLMSDirector 9.0.2409.2501): the pass-3 challenge is
+    /// carried by a protected frame whose header IC is one **ahead** of the IC
+    /// inside `f(StoC)`. The frame is deciphered (and `client_glo_ic` advanced)
+    /// before the inner challenge is checked, so the check must compare against the
+    /// value at handshake start (9.2.3.3.7.3), not the already-advanced one.
+    #[cfg(feature = "hls-gmac")]
+    #[test]
+    fn process_request_hls_gmac_accepts_challenge_ic_behind_frame_ic() {
+        use cosempdu::acse::{ACSEApdu, AssociationResult};
+
+        // Captured AARQ: configurator, LN_WITH_CIPHERING, HighGMAC, CtoS and
+        // `glo-initiateRequest` with IC=86 (client title ABCDEFGH).
+        #[rustfmt::skip]
+        const AARQ: [u8; 83] = [
+            0x60, 0x51, 0xA1, 0x09, 0x06, 0x07, 0x60, 0x85, 0x74, 0x05, 0x08, 0x01, 0x03, 0xA6,
+            0x0A, 0x04, 0x08, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x8A, 0x02, 0x07,
+            0x80, 0x8B, 0x07, 0x60, 0x85, 0x74, 0x05, 0x08, 0x02, 0x05, 0xAC, 0x12, 0x80, 0x10,
+            0x57, 0x6D, 0x4E, 0x26, 0x65, 0x6B, 0x57, 0x0E, 0x1A, 0x12, 0x6A, 0x71, 0x11, 0x2F,
+            0x67, 0x2B, 0xBE, 0x17, 0x04, 0x15, 0x21, 0x13, 0x20, 0x00, 0x00, 0x00, 0x56, 0x2B,
+            0xC7, 0xE8, 0xEF, 0xA7, 0x93, 0x71, 0x0D, 0x04, 0x6B, 0x43, 0x82, 0x7F, 0x15,
+        ];
+        // Captured pass 3: `glo-action-request` (SC=0x20, frame IC=88) whose inner
+        // ActionRequest carries `f(StoC)` with SC=0x10 and IC=87.
+        #[rustfmt::skip]
+        const PASS3: [u8; 39] = [
+            0xCB, 0x25, 0x20, 0x00, 0x00, 0x00, 0x58, 0xF7, 0x62, 0x28, 0xC1, 0xB1, 0xFC, 0x1E,
+            0xC6, 0x08, 0x8C, 0xDB, 0x3C, 0x11, 0xD3, 0x8C, 0x35, 0x02, 0xD0, 0x69, 0xF7, 0x72,
+            0x45, 0xC5, 0x67, 0x4F, 0xED, 0x75, 0x56, 0xB4, 0x8C, 0x49, 0x5F,
+        ];
+        // StoC from the captured AARE (the challenge the client MACed).
+        const STOC: [u8; 16] = [
+            0xD7, 0x87, 0x76, 0x47, 0x53, 0xB7, 0xFF, 0x1F, 0x7B, 0x0B, 0x70, 0x9A, 0x22, 0x68,
+            0x9E, 0x26,
+        ];
+
+        static METHODS: [crate::MethodDesc; crate::METHOD_COUNT] =
+            crate::merge_methods::<{ crate::METHOD_COUNT }>(
+                &[],
+                crate::OBJECTS,
+                &[],
+                crate::METHODS,
+            );
+
+        let mut server: LogicalDevice = LogicalDevice::new(
+            DEFAULT_OBJECTS,
+            &DEFAULT_ATTRS,
+            &METHODS,
+            &DEFAULT_CODECS,
+            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
+            SERVER_SAP,
+        );
+        server.set_security_keys(crate::SecurityKeys {
+            kek: [0; 16],
+            guek: CIPHER_GUEK,
+            gbek: [0; 16],
+            gak: CIPHER_GAK,
+        });
+        let mut pools = test_pools();
+        let mut session: Session = connect(&server);
+        session.transport_ref =
+            TransportRef::Wrapper(Wrapper::new(1, client_sap::CONFIGURATOR as u16));
+
+        // AARQ → accepted, `client_glo_ic` = 86 + 1 = 87.
+        session.rx_mut()[..AARQ.len()].copy_from_slice(&AARQ);
+        session.set_rx_len(AARQ.len());
+        {
+            let (associations, _, rx, tx) = session.parts();
+            server
+                .process_request(
+                    associations,
+                    rx,
+                    tx,
+                    Wrapper::new(client_sap::CONFIGURATOR as u16, 1),
+                    &mut pools,
+                )
+                .unwrap();
+        }
+        {
+            let tx = session.tx();
+            let (_, apdu_len) = Wrapper::get(&mut Reader::new(&tx[..8])).unwrap();
+            match ACSEApdu::get(&mut Reader::new(&tx[8..8 + apdu_len as usize])).unwrap() {
+                ACSEApdu::Aare(a) => assert_eq!(a.result, AssociationResult::Accepted),
+                other => panic!("expected AARE, got {other:?}"),
+            }
+        }
+        assert_eq!(server.client_invocation_counter(), 87);
+
+        // Use the StoC the captured challenge was computed over.
+        {
+            let settings = crate::association(&session.associations, client_sap::CONFIGURATOR)
+                .expect("association established");
+            pools
+                .hls
+                .state_mut(settings)
+                .expect("handshake pending")
+                .stoc
+                .set(&STOC);
+        }
+
+        // Pass 3: frame IC=88, challenge IC=87 → accepted.
+        session.rx_mut()[..PASS3.len()].copy_from_slice(&PASS3);
+        session.set_rx_len(PASS3.len());
+        {
+            let (associations, _, rx, tx) = session.parts();
+            server
+                .process_request(
+                    associations,
+                    rx,
+                    tx,
+                    Wrapper::new(client_sap::CONFIGURATOR as u16, 1),
+                    &mut pools,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            state_of(&session, client_sap::CONFIGURATOR),
+            Some(AssociationState::Associated)
+        );
+        // The frame advanced the lowest value to 89; the challenge (87) must not
+        // lower it.
+        assert_eq!(server.client_invocation_counter(), 89);
     }
 
     /// HLS GMAC 4-pass end-to-end: AARQ (CtoS) → AARE (StoC) → ACTION pass 3 →
@@ -11447,17 +12264,18 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &METHODS,
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(MUT) },
             SERVER_SAP,
-        )
-        .with_methods(&METHODS);
+        );
         server.set_security_keys(SecurityKeys {
             guek: EK,
             gak: AK,
             ..SecurityKeys::new()
         });
         let mut pools = Pools::<3, 3, 3>::new();
+        pools.set_rng(test_rng);
 
         fn put_aarq(session: &mut Session) {
             let req = InitiateRequest::new(CONF, 1200);
@@ -11505,11 +12323,34 @@ mod wrapper_tests {
                 .unwrap();
         }
 
+        fn read_stoc(session: &Session) -> std::vec::Vec<u8> {
+            let tx = session.tx();
+            let (_, apdu_len) = Wrapper::get(&mut Reader::new(&tx[..8])).unwrap();
+            let apdu = &tx[8..8 + apdu_len as usize];
+            match ACSEApdu::get(&mut Reader::new(apdu)).unwrap() {
+                ACSEApdu::Aare(a) => match a.responding_authentication_value {
+                    Some(AuthenticationValue::CharString(v)) => v.to_vec(),
+                    other => panic!("expected StoC, got {other:?}"),
+                },
+                other => panic!("expected AARE, got {other:?}"),
+            }
+        }
+
+        fn action_result(session: &Session) -> ActionResult {
+            let tx = session.tx();
+            let (_, apdu_len) = Wrapper::get(&mut Reader::new(&tx[..8])).unwrap();
+            let apdu = &tx[8..8 + apdu_len as usize];
+            match ActionResponse::get(&mut Reader::new(apdu)).unwrap() {
+                ActionResponse::Normal(n) => n.single_response.result,
+                other => panic!("expected ActionResponse, got {other:?}"),
+            }
+        }
+
         // --- Pass 1/2: AARQ → AARE with StoC. ---
         // HLS state is per connection, but GUEK is per logical device: a second
         // connection (even with the same wPort) is rejected-transient while the
         // first holds the GUEK reservation. Disconnect releases both.
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
         put_aarq(&mut session);
         exchange(
             &mut server,
@@ -11518,7 +12359,7 @@ mod wrapper_tests {
             client_sap::CONFIGURATOR,
         );
 
-        let mut same_port = server.on_connect(Media::Tcp).unwrap();
+        let mut same_port = connect(&server);
         put_aarq(&mut same_port);
         exchange(
             &mut server,
@@ -11539,7 +12380,7 @@ mod wrapper_tests {
 
         // Abandon the handshake (no pass 3): disconnect releases GUEK and the HLS slot.
         server.on_disconnect_session(&session, &mut pools);
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
         put_aarq(&mut session);
         exchange(
             &mut server,
@@ -11632,7 +12473,7 @@ mod wrapper_tests {
         // GUEK is exclusive: a second client cannot associate while this AA
         // holds it — the AARE is rejected-transient; after the release the next
         // client is accepted again.
-        let mut other = server.on_connect(Media::Tcp).unwrap();
+        let mut other = connect(&server);
         put_aarq(&mut other);
         exchange(
             &mut server,
@@ -11654,8 +12495,47 @@ mod wrapper_tests {
         // Release this connection; the next client may take GUEK again.
         server.on_disconnect_session(&session, &mut pools);
 
-        // --- A wrong f(StoC) is rejected and drops the AA. ---
-        let mut session2 = server.on_connect(Media::Tcp).unwrap();
+        // The successful pass 3 consumed client IC 1: the lowest acceptable
+        // value is now 2.
+        assert_eq!(server.client_invocation_counter(), 2);
+
+        // Every rejection drops the AA, so each case below starts a fresh
+        // handshake on the same connection.
+        let mut session2 = connect(&server);
+
+        // --- Stale IC with a valid tag → rejected (9.2.3.3.7.3). ---
+        put_aarq(&mut session2);
+        exchange(
+            &mut server,
+            &mut session2,
+            &mut pools,
+            client_sap::CONFIGURATOR,
+        );
+        let stoc_stale = read_stoc(&session2);
+        let mut f_stale = [0u8; 17];
+        assert!(hls_gmac_f(
+            &aes,
+            &AK,
+            &CLIENT_TITLE,
+            0x10,
+            1,
+            &stoc_stale,
+            &mut f_stale
+        ));
+        put_action(&mut session2, &f_stale);
+        exchange(
+            &mut server,
+            &mut session2,
+            &mut pools,
+            client_sap::CONFIGURATOR,
+        );
+        assert_eq!(action_result(&session2), ActionResult::ReadWriteDenied);
+        assert_eq!(
+            state_of(&session2, client_sap::CONFIGURATOR),
+            Some(AssociationState::Idle)
+        );
+
+        // --- Fresh IC with a wrong tag → rejected. ---
         put_aarq(&mut session2);
         exchange(
             &mut server,
@@ -11665,6 +12545,7 @@ mod wrapper_tests {
         );
         let mut bad = [0u8; 17];
         bad[0] = 0x10;
+        bad[1..5].copy_from_slice(&server.client_invocation_counter().to_be_bytes());
         put_action(&mut session2, &bad);
         exchange(
             &mut server,
@@ -11672,16 +12553,39 @@ mod wrapper_tests {
             &mut pools,
             client_sap::CONFIGURATOR,
         );
-        let result = {
-            let tx = session2.tx();
-            let (_, apdu_len) = Wrapper::get(&mut Reader::new(&tx[..8])).unwrap();
-            let apdu = &tx[8..8 + apdu_len as usize];
-            match ActionResponse::get(&mut Reader::new(apdu)).unwrap() {
-                ActionResponse::Normal(n) => n.single_response.result,
-                other => panic!("expected ActionResponse, got {other:?}"),
-            }
-        };
-        assert_eq!(result, ActionResult::ReadWriteDenied);
+        assert_eq!(action_result(&session2), ActionResult::ReadWriteDenied);
+        assert_eq!(
+            state_of(&session2, client_sap::CONFIGURATOR),
+            Some(AssociationState::Idle)
+        );
+
+        // --- IC == u32::MAX with a valid tag → rejected (cannot advance). ---
+        put_aarq(&mut session2);
+        exchange(
+            &mut server,
+            &mut session2,
+            &mut pools,
+            client_sap::CONFIGURATOR,
+        );
+        let stoc_max = read_stoc(&session2);
+        let mut f_max = [0u8; 17];
+        assert!(hls_gmac_f(
+            &aes,
+            &AK,
+            &CLIENT_TITLE,
+            0x10,
+            u32::MAX,
+            &stoc_max,
+            &mut f_max
+        ));
+        put_action(&mut session2, &f_max);
+        exchange(
+            &mut server,
+            &mut session2,
+            &mut pools,
+            client_sap::CONFIGURATOR,
+        );
+        assert_eq!(action_result(&session2), ActionResult::ReadWriteDenied);
         assert_eq!(
             state_of(&session2, client_sap::CONFIGURATOR),
             Some(AssociationState::Idle)
@@ -11712,6 +12616,7 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -11722,10 +12627,11 @@ mod wrapper_tests {
             gbek: [0; 16],
             gak: CIPHER_GAK,
         });
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
         session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, client_sap::PUBLIC as u16));
         let mut s = Settings::public();
-        s.state = AssociationState::Associated;
+        s.state.set_assoc(AssociationState::Associated);
+        s.conformance = CONF;
         s.app_context = ApplicationContextName::LogicalNameCiphering;
         s.system_title_c = Some(SystemTitle::from_slice(&CIPHER_CLIENT_TITLE).unwrap());
         crate::association_insert(&mut session.associations, s);
@@ -11903,6 +12809,172 @@ mod wrapper_tests {
         payload
     }
 
+    /// Secured release (Green Book 9.3.3, 9.4.5.2): a ciphered AA releases with an
+    /// RLRQ carrying a ciphered `glo-initiateRequest`; the RLRE must mirror it with
+    /// a ciphered `glo-initiateResponse` carrying the negotiated context.
+    #[cfg(all(feature = "tcp", feature = "hls-gmac"))]
+    #[test]
+    fn process_request_confirms_secured_release() {
+        use crate::crypto::Aes128;
+        use cosempdu::apdu::{InitiateRequest, InitiateResponse};
+
+        let (mut server, mut session, mut pools) = ciphering_session();
+        let ek = Aes128::new(&CIPHER_GUEK);
+
+        // Ciphered `glo-initiateRequest` in the RLRQ user-information (SC=A+E, IC=0).
+        let mut init = [0u8; 32];
+        let init_len = InitiateRequest::new(CONF, 1200)
+            .put(&mut ByteBuffer::new(&mut init))
+            .unwrap();
+        let glo = protect_request(
+            0x21,
+            false,
+            0x30,
+            0,
+            &ek,
+            &CIPHER_GAK,
+            &CIPHER_CLIENT_TITLE,
+            &init[..init_len],
+        );
+        let mut request = [0u8; 64];
+        let n = RLRQapdu {
+            reason: Some(ReleaseRequestReason::Normal),
+            user_information: Some(&glo),
+        }
+        .put(&mut ByteBuffer::new(&mut request))
+        .unwrap();
+
+        let resp = run_protected(
+            &mut server,
+            &mut session,
+            &mut pools,
+            &request[..n],
+            client_sap::PUBLIC,
+        )
+        .expect("secured RLRQ is confirmed");
+
+        let rlre = match ACSEApdu::get(&mut Reader::new(&resp)).unwrap() {
+            ACSEApdu::Rlre(rlre) => rlre,
+            other => panic!("expected RLRE, got {other:?}"),
+        };
+        assert_eq!(rlre.reason, Some(ReleaseResponseReason::Normal));
+        let ui = rlre
+            .user_information
+            .expect("RLRE carries the ciphered InitiateResponse");
+        let inner = unprotect_response(ui, 0x28, &ek, &CIPHER_GAK, &CIPHER_SERVER_TITLE);
+        assert_eq!(inner[0], 0x08, "inner InitiateResponse");
+        InitiateResponse::get(&mut Reader::new(&inner)).expect("InitiateResponse decodes");
+
+        // The AA is released (session cleanup after the RLRE).
+        assert!(state_of(&session, client_sap::PUBLIC).is_none());
+    }
+
+    /// Secured release that cannot be verified is silently discarded: no RLRE, the
+    /// AA stays `Associated` (Green Book 9.4.5.2) — a plain RLRE would confirm an
+    /// unauthenticated release.
+    #[cfg(all(feature = "tcp", feature = "hls-gmac"))]
+    #[test]
+    fn process_request_discards_unverifiable_secured_release() {
+        use crate::crypto::Aes128;
+        use cosempdu::apdu::InitiateRequest;
+
+        let (mut server, mut session, mut pools) = ciphering_session();
+        let ek = Aes128::new(&CIPHER_GUEK);
+
+        let mut init = [0u8; 32];
+        let init_len = InitiateRequest::new(CONF, 1200)
+            .put(&mut ByteBuffer::new(&mut init))
+            .unwrap();
+        // IC = u32::MAX is rejected outright by the GUEK decryption counter.
+        let glo = protect_request(
+            0x21,
+            false,
+            0x30,
+            u32::MAX,
+            &ek,
+            &CIPHER_GAK,
+            &CIPHER_CLIENT_TITLE,
+            &init[..init_len],
+        );
+        let mut request = [0u8; 64];
+        let n = RLRQapdu {
+            reason: Some(ReleaseRequestReason::Normal),
+            user_information: Some(&glo),
+        }
+        .put(&mut ByteBuffer::new(&mut request))
+        .unwrap();
+
+        assert!(
+            run_protected(
+                &mut server,
+                &mut session,
+                &mut pools,
+                &request[..n],
+                client_sap::PUBLIC,
+            )
+            .is_none(),
+            "unverifiable secured RLRQ is silently discarded"
+        );
+        assert_eq!(
+            state_of(&session, client_sap::PUBLIC),
+            Some(AssociationState::Associated),
+            "the AA stays established"
+        );
+    }
+
+    /// Green Book 9.3.3: `Proposed_xDLMS_Context` in the RLRQ is valid only for a
+    /// ciphered AA. On a plain AA the `user-information` is not a ciphered
+    /// `InitiateRequest`, so the RLRQ is silently discarded (9.4.5.2): no RLRE.
+    #[cfg(feature = "tcp")]
+    #[test]
+    fn process_request_discards_release_user_information_on_plain_aa() {
+        let mut server: LogicalDevice = LogicalDevice::new(
+            DEFAULT_OBJECTS,
+            &DEFAULT_ATTRS,
+            &[],
+            &DEFAULT_CODECS,
+            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
+            SERVER_SAP,
+        );
+        let mut session = connect(&server);
+        session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, 16));
+        install(
+            &mut session,
+            client_sap::PUBLIC,
+            AssociationState::Associated,
+        );
+
+        let ui = [0x21u8, 0x00];
+        let mut backing = [0u8; 32];
+        let n = RLRQapdu {
+            reason: Some(ReleaseRequestReason::Normal),
+            user_information: Some(&ui),
+        }
+        .put(&mut ByteBuffer::new(&mut backing))
+        .unwrap();
+        session.rx_mut()[..n].copy_from_slice(&backing[..n]);
+        session.set_rx_len(n);
+
+        let send = {
+            let (associations, _, rx, tx) = session.parts();
+            server
+                .process_request(
+                    associations,
+                    rx,
+                    tx,
+                    Wrapper::new(16, 1),
+                    &mut Pools::<3, 3, 3>::new(),
+                )
+                .unwrap()
+        };
+        assert!(!send, "the RLRQ is silently discarded");
+        assert_eq!(
+            state_of(&session, client_sap::PUBLIC),
+            Some(AssociationState::Associated),
+            "the AA stays established"
+        );
+    }
+
     /// Authenticated-only (`A=1, E=0`) service-specific glo GET: the plaintext is
     /// in the clear, protected by a GMAC tag; the response is protected the same
     /// way and a replay of the same IC is dropped.
@@ -11992,14 +13064,122 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        server.server_glo_ic = u32::MAX;
-        assert_eq!(server.next_glo_ic(), None);
-        assert_eq!(server.server_glo_ic, u32::MAX);
+        server.security.primary_mut().glo_server_ic = u32::MAX;
+        assert_eq!(server.next_glo_ic(0), None);
+        assert_eq!(server.security.primary().glo_server_ic, u32::MAX);
         assert_eq!(server.server_invocation_counter(), u32::MAX);
+    }
+
+    /// Security setups are addressed by their catalog OBIS: `empty` leaves all
+    /// slots free, `provision` fills them in order (rejecting duplicates), and
+    /// `resolve` maps a reference to its slot. The `Invocation counter` object
+    /// `0-b-43-1-e-255` selects the setup with the same instance `e`.
+    #[cfg(all(feature = "tcp", feature = "hls-gmac"))]
+    #[test]
+    fn security_setups_provision_and_resolve() {
+        use crate::{invocation_counter_obis, SecurityKeys, SecuritySetups, SECURITY_SETUP_OBIS};
+
+        let first = SECURITY_SETUP_OBIS;
+        let second = dlms1::obis::ObisCode::new(0, 0, 43, 0, 2, 255);
+
+        let mut sets = SecuritySetups::<2>::empty();
+        assert_eq!(sets.provision(first), Some(0));
+        assert_eq!(sets.provision(second), Some(1));
+        assert_eq!(sets.provision(first), None, "duplicate OBIS");
+        assert_eq!(
+            sets.provision(dlms1::obis::ObisCode::new(0, 0, 43, 0, 3, 255)),
+            None,
+            "no free slot"
+        );
+
+        assert_eq!(sets.resolve(&first), Some(0));
+        assert_eq!(sets.resolve(&second), Some(1));
+        assert_eq!(sets.get(0).keys, SecurityKeys::new());
+        assert_eq!(sets.get(0).obis, Some(first));
+
+        assert_eq!(
+            sets.invocation_counter_slot(&invocation_counter_obis(0, 1)),
+            Some(0)
+        );
+        assert_eq!(
+            sets.invocation_counter_slot(&invocation_counter_obis(0, 2)),
+            Some(1)
+        );
+        assert_eq!(
+            sets.invocation_counter_slot(&invocation_counter_obis(0, 3)),
+            None
+        );
+    }
+
+    /// Key material is isolated per setup, and reusing another setup's non-zero
+    /// GUEK/GAK is rejected (their IV counters would collide).
+    #[cfg(all(feature = "tcp", feature = "hls-gmac"))]
+    #[test]
+    fn security_setups_reject_duplicate_guek() {
+        use crate::{SecurityKeys, SecuritySetups, SECURITY_SETUP_OBIS};
+
+        let mut sets = SecuritySetups::<2>::empty();
+        sets.provision(SECURITY_SETUP_OBIS);
+        sets.provision(dlms1::obis::ObisCode::new(0, 0, 43, 0, 2, 255));
+
+        let key = [7u8; 16];
+        sets.get_mut(0).keys = SecurityKeys {
+            guek: key,
+            ..SecurityKeys::new()
+        };
+
+        let mut next = SecurityKeys {
+            guek: key,
+            ..SecurityKeys::new()
+        };
+        assert!(sets.has_conflicting_guek(1, &next));
+        // Zero keys are "unprovisioned" and never conflict.
+        assert!(!sets.has_conflicting_guek(1, &SecurityKeys::new()));
+        // Re-provisioning the same slot is not a conflict.
+        assert!(!sets.has_conflicting_guek(0, &next));
+        // A different GUEK is fine.
+        next.guek = [8u8; 16];
+        assert!(!sets.has_conflicting_guek(1, &next));
+    }
+
+    /// GUEK ownership is tracked per Security setup: different setups do not
+    /// overwrite each other's owner (the counters are per slot).
+    #[cfg(all(feature = "tcp", feature = "hls-gmac"))]
+    #[test]
+    fn guek_owner_is_per_setup() {
+        use crate::{GuekOwner, SecuritySetups, SECURITY_SETUP_OBIS};
+
+        let mut sets = SecuritySetups::<2>::empty();
+        sets.provision(SECURITY_SETUP_OBIS);
+        sets.provision(dlms1::obis::ObisCode::new(0, 0, 43, 0, 2, 255));
+
+        sets.set_guek_owner(
+            0,
+            Some(GuekOwner {
+                addr: 1,
+                conn: 0x1000,
+            }),
+        );
+        sets.set_guek_owner(
+            1,
+            Some(GuekOwner {
+                addr: 2,
+                conn: 0x2000,
+            }),
+        );
+
+        // Slot 1 did not overwrite slot 0.
+        assert_eq!(sets.guek_owner(0).map(|o| o.addr), Some(1));
+        assert_eq!(sets.guek_owner(1).map(|o| o.addr), Some(2));
+
+        sets.set_guek_owner(0, None);
+        assert!(sets.guek_owner(0).is_none());
+        assert_eq!(sets.guek_owner(1).map(|o| o.conn), Some(0x2000));
     }
 
     /// Encrypted and authenticated (`A=1, E=1`) service-specific glo GET.
@@ -12132,18 +13312,18 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &METHODS,
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(MUT) },
             SERVER_SAP,
-        )
-        .with_methods(&METHODS);
+        );
         server.set_security_keys(crate::SecurityKeys {
             kek: [0; 16],
             guek: CIPHER_GUEK,
             gbek: [0; 16],
             gak: CIPHER_GAK,
         });
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
         session.transport_ref =
             TransportRef::Wrapper(Wrapper::new(1, client_sap::CONFIGURATOR as u16));
 
@@ -12184,7 +13364,7 @@ mod wrapper_tests {
                     rx,
                     tx,
                     Wrapper::new(client_sap::CONFIGURATOR as u16, 1),
-                    &mut Pools::<3, 3, 3>::new(),
+                    &mut test_pools(),
                 )
                 .unwrap()
         };
@@ -12252,6 +13432,7 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -12262,7 +13443,7 @@ mod wrapper_tests {
             gbek: [0; 16],
             gak: CIPHER_GAK,
         });
-        let mut session = server.on_connect(Media::Tcp).unwrap();
+        let mut session = connect(&server);
         session.transport_ref =
             TransportRef::Wrapper(Wrapper::new(1, client_sap::CONFIGURATOR as u16));
 
@@ -12276,7 +13457,7 @@ mod wrapper_tests {
                     rx,
                     tx,
                     Wrapper::new(client_sap::CONFIGURATOR as u16, 1),
-                    &mut Pools::<3, 3, 3>::new(),
+                    &mut test_pools(),
                 )
                 .unwrap()
         };
@@ -12310,6 +13491,82 @@ mod wrapper_tests {
             state_of(&session, client_sap::CONFIGURATOR),
             Some(AssociationState::Associating)
         );
+    }
+
+    /// `LN_WITH_CIPHERING` on an association without a `security_setup_reference`
+    /// (public has none) is rejected: there is no security context for that AA
+    /// (Green Book 4.5.5, Blue Book 6.2.36).
+    #[cfg(all(feature = "tcp", feature = "hls-gmac"))]
+    #[test]
+    fn process_request_rejects_ciphering_without_security_setup() {
+        use cosempdu::acse::{
+            ACSEApdu, AcseServiceUser, AssociateSourceDiagnostic, AssociationResult,
+        };
+
+        // The same real ciphered AARQ as `process_request_accepts_real_ciphered_aarq`
+        // (`LN_WITH_CIPHERING`, client title `ABCDEFGH`, ciphered glo-initiateRequest),
+        // but sent on the public `client_SAP` (no `security_setup_reference`).
+        #[rustfmt::skip]
+        const AARQ: [u8; 83] = [
+            0x60, 0x51, 0xA1, 0x09, 0x06, 0x07, 0x60, 0x85, 0x74, 0x05, 0x08, 0x01, 0x03, 0xA6,
+            0x0A, 0x04, 0x08, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x8A, 0x02, 0x07,
+            0x80, 0x8B, 0x07, 0x60, 0x85, 0x74, 0x05, 0x08, 0x02, 0x05, 0xAC, 0x12, 0x80, 0x10,
+            0x20, 0x15, 0x08, 0x3F, 0x08, 0x20, 0x26, 0x39, 0x01, 0x68, 0x4A, 0x19, 0x4C, 0x3F,
+            0x41, 0x08, 0xBE, 0x17, 0x04, 0x15, 0x21, 0x13, 0x20, 0x00, 0x00, 0x00, 0x00, 0x1F,
+            0x58, 0x4B, 0x30, 0x32, 0xAF, 0x28, 0x57, 0x07, 0x12, 0xC6, 0x0D, 0x7E, 0x8F,
+        ];
+
+        let _hls = HLS_TEST_LOCK.lock().unwrap();
+
+        let mut server: LogicalDevice = LogicalDevice::new(
+            DEFAULT_OBJECTS,
+            &DEFAULT_ATTRS,
+            &[],
+            &DEFAULT_CODECS,
+            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
+            SERVER_SAP,
+        );
+        server.set_security_keys(crate::SecurityKeys {
+            kek: [0; 16],
+            guek: CIPHER_GUEK,
+            gbek: [0; 16],
+            gak: CIPHER_GAK,
+        });
+        let mut session = connect(&server);
+        session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, client_sap::PUBLIC as u16));
+
+        session.rx_mut()[..AARQ.len()].copy_from_slice(&AARQ);
+        session.set_rx_len(AARQ.len());
+        let send = {
+            let (associations, _, rx, tx) = session.parts();
+            server
+                .process_request(
+                    associations,
+                    rx,
+                    tx,
+                    Wrapper::new(client_sap::PUBLIC as u16, 1),
+                    &mut Pools::<3, 3, 3>::new(),
+                )
+                .unwrap()
+        };
+        assert!(send, "rejected AARQ is answered");
+
+        let tx = session.tx();
+        let (_, apdu_len) = Wrapper::get(&mut Reader::new(&tx[..8])).unwrap();
+        let apdu = &tx[8..8 + apdu_len as usize];
+        match ACSEApdu::get(&mut Reader::new(apdu)).unwrap() {
+            ACSEApdu::Aare(a) => {
+                assert_eq!(a.result, AssociationResult::RejectedPermanent);
+                assert_eq!(
+                    a.result_source_diagnostic,
+                    AssociateSourceDiagnostic::ServiceUser(
+                        AcseServiceUser::ApplicationContextNameNotSupported
+                    )
+                );
+            }
+            other => panic!("expected AARE, got {other:?}"),
+        }
+        assert!(state_of(&session, client_sap::PUBLIC).is_none());
     }
 
     /// Enforces the two InitiateRequest protection rules (Green Book 9.1.4.4):
@@ -12376,15 +13633,21 @@ mod wrapper_tests {
                 )
             };
 
-            let mut server: LogicalDevice =
-                LogicalDevice::new(DEFAULT_OBJECTS, attrs, &DEFAULT_CODECS, mutable, SERVER_SAP);
+            let mut server: LogicalDevice = LogicalDevice::new(
+                DEFAULT_OBJECTS,
+                attrs,
+                &[],
+                &DEFAULT_CODECS,
+                mutable,
+                SERVER_SAP,
+            );
             server.set_security_keys(crate::SecurityKeys {
                 kek: [0; 16],
                 guek: CIPHER_GUEK,
                 gbek: [0; 16],
                 gak: CIPHER_GAK,
             });
-            let mut session: Session = server.on_connect(Media::Tcp).unwrap();
+            let mut session: Session = connect(&server);
             session.transport_ref =
                 TransportRef::Wrapper(Wrapper::new(1, client_sap::CONFIGURATOR as u16));
 
@@ -12426,7 +13689,7 @@ mod wrapper_tests {
                         rx,
                         tx,
                         Wrapper::new(client_sap::CONFIGURATOR as u16, 1),
-                        &mut Pools::<3, 3, 3>::new(),
+                        &mut test_pools(),
                     )
                     .unwrap()
             };
@@ -12513,6 +13776,7 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -12524,7 +13788,7 @@ mod wrapper_tests {
             gak: CIPHER_GAK,
         });
         let mut pools = Pools::<3, 3, 3>::new();
-        let mut session: Session = server.on_connect(Media::Tcp).unwrap();
+        let mut session: Session = connect(&server);
         session.transport_ref =
             TransportRef::Wrapper(Wrapper::new(1, client_sap::CONFIGURATOR as u16));
 
@@ -12600,6 +13864,7 @@ mod wrapper_tests {
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -12610,8 +13875,8 @@ mod wrapper_tests {
             gbek: [0; 16],
             gak: CIPHER_GAK,
         });
-        let mut pools = Pools::<3, 3, 3>::new();
-        let mut session: Session = server.on_connect(Media::Tcp).unwrap();
+        let mut pools = test_pools();
+        let mut session: Session = connect(&server);
         session.transport_ref =
             TransportRef::Wrapper(Wrapper::new(1, client_sap::CONFIGURATOR as u16));
 
@@ -12663,7 +13928,8 @@ mod wrapper_tests {
         const CLIENT_TITLE: [u8; 8] = *b"ABCDEFGH";
         crate::association_mut(&mut session.associations, client_sap::CONFIGURATOR)
             .unwrap()
-            .state = AssociationState::Associated;
+            .state
+            .set_assoc(AssociationState::Associated);
         let ded_ek = crate::crypto::Aes128::new(&DED);
         let ded_get = protect_request(
             0xD0,
@@ -12719,10 +13985,32 @@ mod wrapper_tests {
         use cosempdu::acse::{AARQapdu, ApplicationContextName, AssociationResult};
         use cosempdu::apdu::InitiateRequest;
 
+        // The default public AA has no Security setup reference (see
+        // `process_request_rejects_ciphering_without_security_setup`). Add attr 9
+        // for it, so this test can cipher over `client_sap::PUBLIC`.
+        const PUBLIC_REF: crate::AttrSpec = crate::AttrSpec {
+            key: crate::AssociationLn::new(crate::ASSOC_LN_PUBLIC_OBIS).security_setup_reference(),
+            access: crate::RO,
+            kind: crate::AttrKind::Static(&crate::SECURITY_SETUP_REF),
+        };
+        static CIPHER_ATTRS: [AttrDesc; crate::ATTRS.len() + 1] =
+            crate::merge_attrs::<{ crate::ATTRS.len() + 1 }>(
+                &[],
+                crate::OBJECTS,
+                crate::ATTRS,
+                &[PUBLIC_REF],
+            );
+        static CIPHER_CODECS: [&dyn Codec; crate::DEFAULT_STATIC_ATTR_COUNT + 1] =
+            crate::merge_codecs::<{ crate::DEFAULT_STATIC_ATTR_COUNT + 1 }>(
+                crate::ATTRS,
+                &[PUBLIC_REF],
+            );
+
         let mut server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
-            &DEFAULT_ATTRS,
-            &DEFAULT_CODECS,
+            &CIPHER_ATTRS,
+            &[],
+            &CIPHER_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
@@ -12733,7 +14021,7 @@ mod wrapper_tests {
             gak: CIPHER_GAK,
         });
         let mut pools = Pools::<3, 3, 3>::new();
-        let mut session: Session = server.on_connect(Media::Tcp).unwrap();
+        let mut session: Session = connect(&server);
         session.transport_ref = TransportRef::Wrapper(Wrapper::new(1, client_sap::PUBLIC as u16));
 
         let ek = Aes128::new(&CIPHER_GUEK);
@@ -12892,6 +14180,7 @@ mod wrapper_tests {
         let server: LogicalDevice = LogicalDevice::new(
             DEFAULT_OBJECTS,
             &DEFAULT_ATTRS,
+            &[],
             &DEFAULT_CODECS,
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
@@ -13047,11 +14336,15 @@ mod wrapper_tests {
             OBJECTS,
             &ROM_ATTRS,
             &[],
+            &[],
             unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
             SERVER_SAP,
         );
-        server.server_glo_ic = 7;
-        server.client_glo_ic = 3;
+        {
+            let slot = server.security.primary_mut();
+            slot.glo_server_ic = 7;
+            slot.glo_client_ic = 3;
+        }
 
         let ctx = Settings::public();
         let desc = CosemAttributeDescriptor {
@@ -13112,22 +14405,31 @@ mod wrapper_tests {
         }
     }
 
-    /// The GUEK pair survives a "reboot" via [`crate::Nvm`]: a fresh `LogicalDevice`
-    /// restores both counters from the record. A blank record leaves them at 0.
+    /// Security keys and GUEK counters survive a "reboot" via [`crate::Nvm`]:
+    /// a fresh `LogicalDevice` restores every provisioned setup's keys
+    /// (`KEY_OFF + slot * NVM_KEY_LEN`) and counters (`IC_OFF + slot * NVM_IC_LEN`).
+    /// Blank records leave the RAM defaults.
     #[cfg(all(feature = "tcp", feature = "hls-gmac"))]
     #[test]
-    fn invocation_counters_persist_via_nvm() {
-        const OFF: usize = 16;
+    fn security_state_persists_via_nvm() {
+        const IC_OFF: usize = 16;
+        const KEY_OFF: usize = IC_OFF + 4 * 12; // after the IC area of MAX_SECURITY_SETUPS
+        const SECOND: dlms1::obis::ObisCode = dlms1::obis::ObisCode::new(0, 0, 43, 0, 2, 255);
 
-        // Startup order: provision keys first (`set_security_keys` may reset the
-        // counters), attach NVM, then load the persisted values.
+        // Startup order: RAM defaults first (they may reset counters), attach NVM,
+        // restore keys, then counters. A second setup is provisioned too, so both
+        // per-slot areas (`slot * NVM_KEY_LEN`, `slot * NVM_IC_LEN`) are exercised.
         fn reboot() -> LogicalDevice {
-            // The mock NVM keeps its state in `TEST_NVM_MEM`; the handle is a
-            // zero-sized unit, so one static serves the serialized reboots.
-            static mut NVM: TestNvm = TestNvm;
+            // The mock NVM keeps its state in `TEST_NVM_MEM`; the handles are
+            // zero-sized, so two statics serve the serialized reboots (hot IC
+            // region and cold key region are separate backends, distinct offsets
+            // in the shared test buffer).
+            static mut NVM_IC: TestNvm = TestNvm;
+            static mut NVM_KEYS: TestNvm = TestNvm;
             let mut server: LogicalDevice = LogicalDevice::new(
                 DEFAULT_OBJECTS,
                 &DEFAULT_ATTRS,
+                &[],
                 &DEFAULT_CODECS,
                 unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
                 SERVER_SAP,
@@ -13138,28 +14440,129 @@ mod wrapper_tests {
                 gbek: [0; 16],
                 gak: CIPHER_GAK,
             });
+            assert_eq!(server.security.provision(SECOND), Some(1));
             // SAFETY: only one `LogicalDevice` outlives a `reboot`; calls are serial
             // (the test drops each server before the next reboot) and the test
             // holds `HLS_TEST_LOCK`.
-            server.set_nvm(unsafe { &mut *core::ptr::addr_of_mut!(NVM) }, OFF);
+            server.set_nvm_ic(unsafe { &mut *core::ptr::addr_of_mut!(NVM_IC) }, IC_OFF);
+            server.set_nvm_keys(unsafe { &mut *core::ptr::addr_of_mut!(NVM_KEYS) }, KEY_OFF);
             server
         }
 
         let _hls = HLS_TEST_LOCK.lock().unwrap();
         TEST_NVM_MEM.lock().unwrap().clear();
 
-        // Blank NVM: the magic does not match → counters stay 0.
-        let mut server = reboot();
-        server.load_invocation_counters().unwrap();
-        assert_eq!((server.server_glo_ic, server.client_glo_ic), (0, 0));
+        let slot0 = |s: &LogicalDevice| {
+            (
+                s.security.slots[0].glo_server_ic,
+                s.security.slots[0].glo_client_ic,
+            )
+        };
+        let slot1 = |s: &LogicalDevice| {
+            (
+                s.security.slots[1].glo_server_ic,
+                s.security.slots[1].glo_client_ic,
+            )
+        };
 
-        server.server_glo_ic = 41;
-        server.client_glo_ic = 17;
-        server.save_invocation_counters();
+        // Blank NVM: no record → RAM defaults, counters 0.
+        let mut server = reboot();
+        server.load_security_keys().unwrap();
+        assert_eq!(server.security.slots[0].keys.guek, CIPHER_GUEK);
+        assert_eq!(server.security.slots[0].keys.gak, CIPHER_GAK);
+        assert_eq!(server.security.slots[1].keys, crate::SecurityKeys::new());
+        server.load_invocation_counters().unwrap();
+        assert_eq!(slot0(&server), (0, 0));
+        assert_eq!(slot1(&server), (0, 0));
+
+        // Overwrite both setups and persist keys + counters.
+        let keys0 = crate::SecurityKeys {
+            kek: [3; 16],
+            guek: [1; 16],
+            gbek: [4; 16],
+            gak: [2; 16],
+        };
+        let keys1 = crate::SecurityKeys {
+            kek: [13; 16],
+            guek: [11; 16],
+            gbek: [14; 16],
+            gak: [12; 16],
+        };
+        server.security.slots[0].keys = keys0;
+        server.security.slots[1].keys = keys1;
+        // The record stores the server high-water mark, not the exact used IC.
+        server.security.slots[0].glo_server_reserved = 41;
+        server.security.slots[0].glo_client_ic = 17;
+        server.security.slots[1].glo_server_reserved = 52;
+        server.security.slots[1].glo_client_ic = 28;
+        server.save_security_keys(0);
+        server.save_security_keys(1);
+        let _ = server.save_invocation_counters(0);
+        let _ = server.save_invocation_counters(1);
         drop(server);
 
         let mut server = reboot();
+        server.load_security_keys().unwrap();
         server.load_invocation_counters().unwrap();
-        assert_eq!((server.server_glo_ic, server.client_glo_ic), (41, 17));
+        assert_eq!(server.security.slots[0].keys, keys0);
+        assert_eq!(server.security.slots[1].keys, keys1);
+        assert_eq!(slot0(&server), (41, 17));
+        assert_eq!(slot1(&server), (52, 28));
+    }
+
+    /// The server IC reserves ahead: the hot record is written about once per
+    /// [`crate::SERVER_IC_RESERVE_WINDOW`], and a reboot restarts at the reserved
+    /// value (skipping forward, never reusing an IV).
+    #[cfg(all(feature = "tcp", feature = "hls-gmac"))]
+    #[test]
+    fn server_ic_reserves_ahead() {
+        use crate::SERVER_IC_RESERVE_WINDOW;
+
+        const OFF: usize = 0;
+        let _hls = HLS_TEST_LOCK.lock().unwrap();
+        TEST_NVM_MEM.lock().unwrap().clear();
+
+        static mut NVM_IC: TestNvm = TestNvm;
+        static mut NVM_IC2: TestNvm = TestNvm;
+
+        let mut server: LogicalDevice = LogicalDevice::new(
+            DEFAULT_OBJECTS,
+            &DEFAULT_ATTRS,
+            &[],
+            &DEFAULT_CODECS,
+            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
+            SERVER_SAP,
+        );
+        server.set_nvm_ic(unsafe { &mut *core::ptr::addr_of_mut!(NVM_IC) }, OFF);
+        // The first IV reserves `1 + WINDOW` *before* it is used.
+        assert_eq!(server.next_glo_ic(0), Some(1));
+        assert_eq!(
+            server.security.slots[0].glo_server_reserved,
+            1 + SERVER_IC_RESERVE_WINDOW
+        );
+        // Within the reservation: no new write, the mark is unchanged.
+        assert_eq!(server.next_glo_ic(0), Some(2));
+        assert_eq!(
+            server.security.slots[0].glo_server_reserved,
+            1 + SERVER_IC_RESERVE_WINDOW
+        );
+        drop(server);
+
+        // A fresh device starts at the reserved mark and continues one past it.
+        let mut rebooted: LogicalDevice = LogicalDevice::new(
+            DEFAULT_OBJECTS,
+            &DEFAULT_ATTRS,
+            &[],
+            &DEFAULT_CODECS,
+            unsafe { &mut *core::ptr::addr_of_mut!(NO_MUT) },
+            SERVER_SAP,
+        );
+        rebooted.set_nvm_ic(unsafe { &mut *core::ptr::addr_of_mut!(NVM_IC2) }, OFF);
+        rebooted.load_invocation_counters().unwrap();
+        assert_eq!(
+            rebooted.server_invocation_counter(),
+            1 + SERVER_IC_RESERVE_WINDOW
+        );
+        assert_eq!(rebooted.next_glo_ic(0), Some(2 + SERVER_IC_RESERVE_WINDOW));
     }
 }

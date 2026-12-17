@@ -53,6 +53,7 @@ fn main() -> Result<(), server::Error> {
     let mut server = LogicalDevice::new(
         OBJECTS,
         &ROM_ATTRS,
+        &[],
         &CODECS,
         unsafe { &mut *core::ptr::addr_of_mut!(MUT) },
         SERVER_SAP,

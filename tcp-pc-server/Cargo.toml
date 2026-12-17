@@ -6,11 +6,12 @@ license = "MIT"
 
 [dependencies]
 static_cell = {version = "2.1"}
+getrandom = "0.2"
 server   = { path = "../server", features = ["tcp", "hls-gmac", "block_transfer_with_get_or_read"] }
 cosempdu = { path = "../cosempdu" }
 tcp-channel = { path = "../tcp-channel" }
 dlms1    = { path = "../DLMS1" }
-tokio    = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time"] }
+tokio    = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time", "signal"] }
 anyhow   = "1"
 
 [features]
@@ -18,6 +19,14 @@ anyhow   = "1"
 # responses go through `get-response-with-datablock`, while a ciphered AARE
 # (`LN_WITH_CIPHERING`, ~95 bytes) still fits. Disable with `--no-default-features`
 # for the full-size buffer.
-default = ["tx-buf-120"]
+#
+# PC storage backend (mutually exclusive):
+# - `pc-fast` (default): in-RAM image, no wear/erase — fastest;
+# - `pc-nor`: W25Q16JL-style NOR emulator (4 KiB sectors, program/erase, wear).
+default = ["tx-buf-120", "pc-fast"]
 # Enable server's `TX_BUF = 120` for testing block transfer: `--features tx-buf-120`.
 tx-buf-120 = ["server/tx-buf-120"]
+pc-fast = []
+pc-nor = []
+# Enable the core server's secure rx wipe (off by default).
+wipe-rx = ["server/wipe-rx"]
